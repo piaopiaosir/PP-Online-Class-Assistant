@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.6.0
+// @version      4.6.1
 // @author       PIAOPIAO
 // @description  🎓网课自动答题/视频助手｜超星学习通·知到智慧树·雨课堂｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜免费题库+Claude/ChatGPT/Gemini/DeepSeek等7款AI双重校验｜手机平板可用｜免费开源持续更新
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -6754,6 +6754,30 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
   const _ppFontDecryptState = { status: null, stats: null, at: 0 };
+  // 雨课堂字体解密诊断（与学习通那套分开记录，随失败审计上报）
+  const _ppYktFontDecryptState = {
+    status: null,
+    detected: null,
+    tableReady: null,
+    cipherBefore: null,
+    cipherAfter: null,
+    stats: null,
+    at: 0
+  };
+  const ppRememberYktFontState = (patch) => {
+    Object.assign(_ppYktFontDecryptState, patch, { at: Date.now() });
+  };
+  const ppYktFontDecryptSnapshot = () => {
+    if (!_ppYktFontDecryptState.status) return null;
+    return {
+      status: _ppYktFontDecryptState.status,
+      detected: _ppYktFontDecryptState.detected,
+      tableReady: _ppYktFontDecryptState.tableReady,
+      cipherBefore: _ppYktFontDecryptState.cipherBefore,
+      cipherAfter: _ppYktFontDecryptState.cipherAfter,
+      stats: _ppYktFontDecryptState.stats || null
+    };
+  };
   const ppFontDecryptDocStats = (doc) => {
     try {
       const styles = doc.querySelectorAll("style");
@@ -6776,8 +6800,13 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
   const ppFontDecryptSnapshot = () => {
-    if (!_ppFontDecryptState.status) return null;
-    return { status: _ppFontDecryptState.status, ...(_ppFontDecryptState.stats || {}) };
+    const snapshot = {};
+    if (_ppFontDecryptState.status) {
+      Object.assign(snapshot, { status: _ppFontDecryptState.status, ...(_ppFontDecryptState.stats || {}) });
+    }
+    const ykt = ppYktFontDecryptSnapshot();
+    if (ykt) snapshot.ykt = ykt;
+    return Object.keys(snapshot).length > 0 ? snapshot : null;
   };
   const decodeCipherFontSafe = (doc) => {
     const remember = (status) => {
@@ -6819,11 +6848,25 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const ppYktPrepareFont = async (doc) => {
     const lib = ppGetFontDecrypt();
-    if (!lib || typeof lib.yktPrepare !== "function") return false;
+    if (!lib || typeof lib.yktPrepare !== "function") {
+      ppRememberYktFontState({ status: "no-lib", detected: null, tableReady: false, stats: null });
+      return false;
+    }
     try {
-      if (typeof lib.yktDetect === "function" && !lib.yktDetect(doc)) return false;
-      return await lib.yktPrepare(doc);
+      const detected = typeof lib.yktDetect === "function" ? !!lib.yktDetect(doc) : null;
+      if (detected === false) {
+        ppRememberYktFontState({ status: "no-cipher", detected: false, tableReady: false, stats: null });
+        return false;
+      }
+      const ok = await lib.yktPrepare(doc);
+      let stats = null;
+      try {
+        stats = typeof lib.yktStats === "function" ? lib.yktStats() : null;
+      } catch (e) {}
+      ppRememberYktFontState({ status: ok ? "ready" : "prepare-fail", detected, tableReady: !!ok, stats });
+      return !!ok;
     } catch (e) {
+      ppRememberYktFontState({ status: "error", tableReady: false });
       return false;
     }
   };
@@ -6832,7 +6875,20 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     const lib = ppGetFontDecrypt();
     if (!lib || typeof lib.cloneDecrypted !== "function") return el;
     try {
-      return lib.cloneDecrypted(el, platform);
+      const clone = lib.cloneDecrypted(el, platform);
+      if (platform === "ykt") {
+        try {
+          const selector = ".xuetangx-com-encrypted-font";
+          const cipherBefore = el && typeof el.querySelectorAll === "function"
+            ? el.querySelectorAll(selector).length
+            : null;
+          const cipherAfter = clone && typeof clone.querySelectorAll === "function"
+            ? clone.querySelectorAll(selector).length
+            : null;
+          ppRememberYktFontState({ cipherBefore, cipherAfter });
+        } catch (e) {}
+      }
+      return clone;
     } catch (e) {
       return el;
     }
@@ -17404,13 +17460,17 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     const yktPrepareFont = async (target) => {
       if (!target) return false;
       if (!ppFontDecryptAvailable()) {
+        ppRememberYktFontState({ status: "no-lib", detected: null, tableReady: false, stats: null });
         return false;
       }
       let hasCipher = false;
       try {
         hasCipher = !!target.querySelector(YKT_SEL.encryptedFont);
       } catch (e) {}
-      if (!hasCipher) return true;
+      if (!hasCipher) {
+        ppRememberYktFontState({ status: "no-cipher", detected: false, tableReady: false, stats: null });
+        return true;
+      }
       const ok = await ppYktPrepareFont(target);
       return ok;
     };
