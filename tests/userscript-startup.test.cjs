@@ -355,6 +355,63 @@ test('a signed-in config response arriving after the preload deadline still trig
   ]);
 });
 
+test('a successful patch sync posts the receipt to /client/config/report', async () => {
+  const calls = [];
+  const scriptCode = '// ==UserScript==\n' + 'x'.repeat(1200);
+  const { document, mounts, startup } = start({
+    head: element('head'), body: element('body'), cookie: 'UID=fixture; fid=school',
+    GM_xmlhttpRequest(options) {
+      const request = new URL(options.url);
+      calls.push({ options, request });
+      if (request.pathname === '/client/config') {
+        options.onload({
+          status: 200,
+          responseHeaders: '',
+          responseText: JSON.stringify({ code: 200, data: {
+            hasUpdate: true,
+            sync: SYNC_TIMINGS,
+            patches: [CONFIG_PATCH],
+          } }),
+        });
+        return;
+      }
+      if (request.pathname === '/patch') {
+        options.onload({ status: 200, responseHeaders: '', responseText: scriptCode });
+        return;
+      }
+      options.onload({
+        status: 200,
+        responseHeaders: '',
+        responseText: JSON.stringify({ code: 200, data: {} }),
+      });
+    },
+  });
+  document.readyState = 'interactive';
+  await startup();
+  assert.equal(mounts.length, 1);
+
+  let reportCall;
+  for (let i = 0; i < 20 && !reportCall; i += 1) {
+    await new Promise(setImmediate);
+    reportCall = calls.find(call => call.request.pathname === '/client/config/report');
+  }
+
+  assert.ok(reportCall, '同步成功后必须发送回执');
+  const configCall = calls.find(call => call.request.pathname === '/client/config');
+  assert.ok(configCall, '启动预加载必须请求配置');
+  assert.equal(reportCall.options.method, 'POST');
+  assert.equal(reportCall.request.origin, configCall.request.origin, '回执和配置必须走同一台服务器');
+  assert.equal(reportCall.options.headers['Content-Type'], 'application/json');
+  assert.equal(reportCall.options.timeout, SYNC_TIMINGS.reportTimeoutMs);
+
+  const body = JSON.parse(reportCall.options.data);
+  assert.equal(body.id, 'pp_tiku');
+  assert.equal(body.ok, true);
+  assert.equal(body.status, 200);
+  assert.equal(body.synced, false);
+  assert.equal(body.handshake, false);
+});
+
 test('the download counter deduplicates across page loads for one hour even if the request fails', async () => {
   const windowMs = 60 * 60 * 1000;
   const storage = new Map();

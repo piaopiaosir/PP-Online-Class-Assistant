@@ -6754,7 +6754,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
   const _ppFontDecryptState = { status: null, stats: null, at: 0 };
-  // 雨课堂字体解密诊断（与学习通那套分开记录，随失败审计上报）
   const _ppYktFontDecryptState = {
     status: null,
     detected: null,
