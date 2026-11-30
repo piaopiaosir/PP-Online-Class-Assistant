@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.6.1
+// @version      4.6.2
 // @author       PIAOPIAO
 // @description  🎓网课自动答题/视频助手｜超星学习通·知到智慧树·雨课堂｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜免费题库+Claude/ChatGPT/Gemini/DeepSeek等7款AI双重校验｜手机平板可用｜免费开源持续更新
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -290,8 +290,10 @@ const LAYOUT_CSS = `@keyframes ppFade{from{opacity:0;transform:translateY(-3px);
 .pp-row.is-off .pp-row-label{color:#a9b4c4;}
 .pp-row .el-switch{--el-switch-on-color:var(--pp-brand);--el-switch-off-color:#dfe4ec;transform:scale(.86);transform-origin:right center;}
 .pp-row .el-input-number{width:80px;}
-.pp-ai{margin:4px 1px 8px;padding:8px;border:1px solid var(--pp-line);border-radius:10px;background:var(--pp-surface-2);transition:opacity .15s;}
-.pp-ai.pp-off{opacity:.55;}
+.pp-ai-fold{display:grid;grid-template-rows:1fr;transition:grid-template-rows .26s cubic-bezier(.22,1,.36,1),opacity .2s ease,visibility 0s linear 0s;}
+.pp-ai-fold.is-off{grid-template-rows:0fr;opacity:0;visibility:hidden;transition:grid-template-rows .24s cubic-bezier(.4,0,.2,1),opacity .16s ease,visibility 0s linear .24s;}
+.pp-ai-fold-inner{overflow:hidden;min-height:0;}
+.pp-ai{margin:4px 1px 8px;padding:8px;border:1px solid var(--pp-line);border-radius:10px;background:var(--pp-surface-2);}
 .pp-ai-row{display:flex;align-items:center;gap:7px;min-height:28px;}
 .pp-ai-row+.pp-ai-row{margin-top:4px;}
 .pp-cost-badge{flex:none;font-size:8px;line-height:1.5;padding:0 4px;border-radius:4px;background:#eef2f7;color:#64748b;font-weight:600;white-space:nowrap;}
@@ -304,6 +306,9 @@ const LAYOUT_CSS = `@keyframes ppFade{from{opacity:0;transform:translateY(-3px);
 .pp-ai-label{flex:none;width:38px;font-size:9.5px;color:#7c899d;}
 .pp-ai .el-select{flex:1;min-width:0;}
 .pp-ai-note{margin-left:auto;font-size:9px;color:var(--pp-text-4);white-space:nowrap;}
+.pp-ai-check{display:flex;align-items:center;gap:8px;min-height:28px;}
+.pp-ai-check-text{flex:1;min-width:0;font-size:10.5px;color:var(--pp-text-2);}
+.pp-ai-tip{margin-top:6px;font-size:9px;line-height:1.55;color:var(--pp-text-4);}
 .pp-hint{display:flex;align-items:flex-start;gap:5px;margin:6px 1px 2px;padding:6px 8px;border-radius:8px;background:var(--pp-surface);border:1px solid var(--pp-line-soft);color:#64748b;font-size:9.5px;line-height:1.5;}
 .pp-hint.warn{background:var(--pp-warning-bg);border-color:var(--pp-warning-line);color:#92400e;}
 .pp-hint.ok{background:var(--pp-success-bg);border-color:var(--pp-success-line);color:#0b7a46;}
@@ -875,6 +880,21 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   };
 
   const PP_HIKE_STUDY_ORIGIN = "https://hike-teaching-center.polymas.com";
+
+  const PP_NORMAL_REVIEW_KEY = "pp_normal_ai_review";
+  const ppNormalReviewEnabled = () => {
+    try {
+      const raw = typeof _GM_getValue === "function" ? _GM_getValue(PP_NORMAL_REVIEW_KEY) : undefined;
+      return raw === undefined || raw === null ? true : !!raw;
+    } catch (e) {
+      return true;
+    }
+  };
+  const ppSetNormalReview = (value) => {
+    try {
+      if (typeof _GM_setValue === "function") _GM_setValue(PP_NORMAL_REVIEW_KEY, !!value);
+    } catch (e) {}
+  };
   const PP_HIKE_BRIDGE = "pp-hike-preview-v1";
   const PP_HIKE_MAX_RATE = 1.5;
   const PP_HIKE_LEASE_MS = 15e3;
@@ -3091,6 +3111,9 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       globalConfig: {
         type: Object,
         required: true
+      },
+      active: {
+        type: Function
       }
     },
     setup(__props) {
@@ -3429,6 +3452,13 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
       const uiView = vue.ref("index");
       const activePartName = vue.ref("");
+      if (typeof __props.active === "function") {
+        vue.watch(() => __props.active(), (now) => {
+          if (now) return;
+          uiView.value = "index";
+          activePartName.value = "";
+        });
+      }
       const parts = vue.computed(() => configStore.platformParams?.[configStore.platformName]?.parts || []);
       const token = vue.computed(() => configStore.queryApis?.[0]?.token || "");
 
@@ -3881,37 +3911,66 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
             default: () => renderOption(option)
           } : undefined))
         });
-        return vue.h("div", { class: ["pp-ai", active ? "" : "pp-off"] }, [
-          vue.h("div", { class: "pp-ai-row" }, [
-            vue.h("span", { class: "pp-ai-label" }, "类型"),
-            select(typeParam.value, typeOptions, !active, (value) => {
-              typeParam.value = value;
-              modelParam.value = (globalModelConfig?.defaultModels || {})[value] || "Standard";
-              triggerUiUpdate();
-            })
+        const normalModeParam = getParam(part, PP_KEY.NORMAL_MODE);
+        const showReview = normalModeParam ? !!normalModeParam.value : !active;
+        return vue.h(vue.Fragment, null, [
+          vue.h("div", { class: ["pp-ai-fold", active ? "" : "is-off"] }, [
+            vue.h("div", { class: "pp-ai-fold-inner" }, [
+              vue.h("div", { class: "pp-ai" }, [
+                vue.h("div", { class: "pp-ai-row" }, [
+                  vue.h("span", { class: "pp-ai-label" }, "类型"),
+                  select(typeParam.value, typeOptions, !active, (value) => {
+                    typeParam.value = value;
+                    modelParam.value = (globalModelConfig?.defaultModels || {})[value] || "Standard";
+                    triggerUiUpdate();
+                  })
+                ]),
+                vue.h("div", { class: "pp-ai-row" }, [
+                  vue.h("span", { class: "pp-ai-label" }, "模型"),
+                  select(modelParam.value, modelOptions, !active, (value) => {
+                    modelParam.value = value;
+                    triggerUiUpdate();
+                  }, (option) => vue.h("div", { class: "pp-cfg-model-option" }, [
+                    vue.h("span", { class: "pp-cfg-model-name" }, option),
+                    modelCostBadge(option)
+                  ]))
+                ]),
+                webParam ? vue.h("div", { class: "pp-ai-row" }, [
+                  vue.h("span", { class: "pp-ai-label" }, "联网"),
+                  vue.h(Switch, {
+                    modelValue: !!webParam.value,
+                    size: "small",
+                    disabled: !active,
+                    "onUpdate:modelValue": (value) => applyBool(part, webParam, value)
+                  }),
+                  vue.h("span", { class: "pp-ai-note" },
+                    webParam.value ? "已开启，增加消耗" : "可选，提高正确率"
+                  )
+                ]) : null
+              ])
+            ])
           ]),
-          vue.h("div", { class: "pp-ai-row" }, [
-            vue.h("span", { class: "pp-ai-label" }, "模型"),
-            select(modelParam.value, modelOptions, !active, (value) => {
-              modelParam.value = value;
-              triggerUiUpdate();
-            }, (option) => vue.h("div", { class: "pp-cfg-model-option" }, [
-              vue.h("span", { class: "pp-cfg-model-name" }, option),
-              modelCostBadge(option)
-            ]))
-          ]),
-          webParam ? vue.h("div", { class: "pp-ai-row" }, [
-            vue.h("span", { class: "pp-ai-label" }, "联网"),
-            vue.h(Switch, {
-              modelValue: !!webParam.value,
-              size: "small",
-              disabled: !active,
-              "onUpdate:modelValue": (value) => applyBool(part, webParam, value)
-            }),
-            vue.h("span", { class: "pp-ai-note" },
-              active ? (webParam.value ? "已开启，增加消耗" : "可选，提高正确率") : "需开启 AI 模式"
-            )
-          ]) : null
+          vue.h("div", { class: ["pp-ai-fold", showReview ? "" : "is-off"] }, [
+            vue.h("div", { class: "pp-ai-fold-inner" }, [
+              vue.h("div", { class: "pp-ai" }, [
+                vue.h("div", { class: "pp-ai-check" }, [
+                  vue.h("span", { class: "pp-ai-check-text" }, "开启AI复查答案"),
+                  vue.h(Switch, {
+                    modelValue: ppNormalReviewEnabled(),
+                    size: "small",
+                    "onUpdate:modelValue": (value) => {
+                      ppSetNormalReview(value);
+                      triggerUiUpdate();
+                    }
+                  })
+                ]),
+                vue.h("div", { class: "pp-ai-tip" }, [
+                  vue.h("div", null, "AI复查答案会增加准确率，关闭可减少答题时间"),
+                  vue.h("div", null, "功能内测中，内测期间此功能免费")
+                ])
+              ])
+            ])
+          ])
         ]);
       };
 
@@ -4936,18 +4995,147 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         return err;
       };
 
+      const AI_JSON_TIMEOUT_MS = 30000;
+      const isAiNetworkBlocked = (error) =>
+        !!error && error.name !== "AbortError" &&
+        (error instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(error.message || "")));
+
+      const aiJsonViaExtension = (url, method, body) => new Promise((resolve, reject) => {
+        if (typeof _GM_xmlhttpRequest !== "function") {
+          reject(new Error("当前页面限制了网络请求，且环境不支持 GM_xmlhttpRequest。"));
+          return;
+        }
+        _GM_xmlhttpRequest({
+          method,
+          url,
+          headers: body
+            ? { "Content-Type": "application/json", Accept: "application/json" }
+            : { Accept: "application/json" },
+          data: body ? JSON.stringify(body) : undefined,
+          timeout: AI_JSON_TIMEOUT_MS,
+          onload: (response) => resolve({
+            ok: response.status >= 200 && response.status < 300,
+            status: response.status,
+            raw: String(response.responseText || "")
+          }),
+          onerror: () => reject(new Error("无法连接 AI 服务，请稍后再试。")),
+          ontimeout: () => reject(new Error("AI 服务响应超时，请稍后再试。"))
+        });
+      });
+
+      const aiJsonRequest = async (url, { method = "GET", body = null } = {}) => {
+        try {
+          const response = await fetch(url, {
+            method,
+            headers: body
+              ? { "Content-Type": "application/json", Accept: "application/json" }
+              : { Accept: "application/json" },
+            body: body ? JSON.stringify(body) : undefined,
+            cache: "no-store"
+          });
+          return { ok: response.ok, status: response.status, raw: await response.text() };
+        } catch (error) {
+          if (!isAiNetworkBlocked(error)) throw error;
+          return aiJsonViaExtension(url, method, body);
+        }
+      };
+
+      const aiChatViaExtension = (url, payload, signal) => new Promise((resolve, reject) => {
+        if (typeof _GM_xmlhttpRequest !== "function") {
+          reject(new Error("当前页面限制了网络请求，且环境不支持 GM_xmlhttpRequest。"));
+          return;
+        }
+        const encoder = new TextEncoder();
+        let controllerRef = null;
+        let request = null;
+        let settled = false;
+        let seen = 0;
+        let status = 200;
+        const stream = new ReadableStream({
+          start(controller) { controllerRef = controller; },
+          cancel() {
+            try { if (request && typeof request.abort === "function") request.abort(); } catch (e) {}
+          }
+        });
+        const settle = () => {
+          if (settled) return;
+          settled = true;
+          resolve(new Response(stream, {
+            status,
+            headers: { "content-type": status === 200 ? "text/event-stream" : "application/json" }
+          }));
+        };
+        const push = (text) => {
+          if (!controllerRef || text.length <= seen) return;
+          const chunk = text.slice(seen);
+          seen = text.length;
+          try { controllerRef.enqueue(encoder.encode(chunk)); } catch (e) {}
+        };
+        try {
+          request = _GM_xmlhttpRequest({
+            method: "POST",
+            url,
+            headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+            data: JSON.stringify(payload),
+            timeout: 0,
+            onprogress: (event) => {
+              if (event && typeof event.status === "number" && event.status > 0) status = event.status;
+              settle();
+              push(String((event && event.responseText) || ""));
+            },
+            onload: (event) => {
+              if (event && typeof event.status === "number" && event.status > 0) status = event.status;
+              settle();
+              push(String((event && event.responseText) || ""));
+              try { if (controllerRef) controllerRef.close(); } catch (e) {}
+            },
+            onerror: () => {
+              if (!settled) { settled = true; reject(new Error("无法连接 AI 服务，请稍后再试。")); return; }
+              try { if (controllerRef) controllerRef.error(new Error("无法连接 AI 服务，请稍后再试。")); } catch (e) {}
+            },
+            ontimeout: () => {
+              if (!settled) { settled = true; reject(new Error("AI 服务响应超时，请稍后再试。")); return; }
+              try { if (controllerRef) controllerRef.error(new Error("AI 服务响应超时，请稍后再试。")); } catch (e) {}
+            }
+          });
+        } catch (error) {
+          settled = true;
+          reject(error);
+          return;
+        }
+        if (signal) {
+          const abortRequest = () => {
+            try { if (request && typeof request.abort === "function") request.abort(); } catch (e) {}
+          };
+          if (signal.aborted) abortRequest();
+          else if (typeof signal.addEventListener === "function") signal.addEventListener("abort", abortRequest, { once: true });
+        }
+      });
+
+      const aiChatRequest = async (payload, signal) => {
+        const url = getAiChatServer() + "/ai/chat";
+        try {
+          return await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+            body: JSON.stringify(payload),
+            signal,
+            cache: "no-store"
+          });
+        } catch (error) {
+          if (!isAiNetworkBlocked(error)) throw error;
+          return aiChatViaExtension(url, payload, signal);
+        }
+      };
+
       const loadModels = async (force) => {
         if (modelsLoading.value) return;
         if (!force && modelsLoaded.value) return;
         modelsLoading.value = true;
         try {
           const modelUrl = getAiChatServer() + "/ai/chat/models";
-          const response = await fetch(modelUrl, {
-            method: "GET",
-            headers: { Accept: "application/json" },
-            cache: "no-store"
-          });
-          const raw = await response.text();
+          const response = await aiJsonRequest(modelUrl, { method: "GET" });
+          const raw = response.raw;
           const data = parseJson(raw);
           const codeValue = data && typeof data === "object" && data.code !== undefined ? data.code : null;
           const code = codeValue !== null && Number.isFinite(Number(codeValue)) ? Number(codeValue) : null;
@@ -5352,13 +5540,9 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         notice.value = null;
         try {
           const sessionUrl = getAiChatServer() + "/ai/chat/session?id=" + encodeURIComponent(sid) + "&token=" + encodeURIComponent(token.value);
-          const response = await fetch(sessionUrl, {
-            method: "GET",
-            headers: { Accept: "application/json" },
-            cache: "no-store"
-          });
+          const response = await aiJsonRequest(sessionUrl, { method: "GET" });
           if (seq !== historySeq) return;
-          const raw = await response.text();
+          const raw = response.raw;
           if (seq !== historySeq) return;
           const data = parseJson(raw);
           const codeValue = data && typeof data === "object" && data.code !== undefined ? data.code : null;
@@ -5462,12 +5646,8 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         deleting.value = true;
         try {
           const deleteUrl = getAiChatServer() + "/ai/chat/session?id=" + encodeURIComponent(id) + "&token=" + encodeURIComponent(token.value);
-          const response = await fetch(deleteUrl, {
-            method: "DELETE",
-            headers: { Accept: "application/json" },
-            cache: "no-store"
-          });
-          const raw = await response.text();
+          const response = await aiJsonRequest(deleteUrl, { method: "DELETE" });
+          const raw = response.raw;
           const data = parseJson(raw);
           const codeValue = data && typeof data === "object" && data.code !== undefined ? data.code : null;
           const code = codeValue !== null && Number.isFinite(Number(codeValue)) ? Number(codeValue) : null;
@@ -5555,23 +5735,14 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         const controller = new AbortController();
         abortController = controller;
         try {
-          const response = await fetch(getAiChatServer() + "/ai/chat", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "text/event-stream"
-            },
-            body: JSON.stringify({
-              token: token.value,
-              sessionId: currentSessionId.value || null,
-              message: text,
-              model: models.value.length ? (selectedModelId.value || undefined) : undefined,
-              deepThinking: deepThinking.value,
-              webSearch: webSearch.value
-            }),
-            signal: controller.signal,
-            cache: "no-store"
-          });
+          const response = await aiChatRequest({
+            token: token.value,
+            sessionId: currentSessionId.value || null,
+            message: text,
+            model: models.value.length ? (selectedModelId.value || undefined) : undefined,
+            deepThinking: deepThinking.value,
+            webSearch: webSearch.value
+          }, controller.signal);
           if (seq !== streamSeq) return;
           const contentType = String(response.headers.get("content-type") || "").toLowerCase();
           if (!response.ok || contentType.includes("application/json")) {
@@ -7911,6 +8082,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
             questionData: questionData,
             verifyAnswer: verifyAnswer,
             aiMode: useAIOnly,
+            normalReview: ppNormalReviewEnabled(),
             enableWebSearch: enableWebSearch,
             model: modelType,
             checkOnly: checkOnly,
@@ -9587,6 +9759,19 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const ppCxTaskTab = (doc) => doc.querySelector("#prev_tab .prev_ul li.active");
 
+  const ppCxContentFrameKey = () => {
+    const frame = document.querySelector("iframe#iframe") || document.querySelector("iframe");
+    const src = frame ? String(frame.src || "") : "";
+    if (src && !src.startsWith("javascript:")) {
+      try {
+        const knowledgeId = new URL(src).searchParams.get("knowledgeid");
+        if (knowledgeId) return `knowledgeid:${knowledgeId}`;
+      } catch (e) {}
+      return src;
+    }
+    return src ? "" : window.location.href;
+  };
+
   const ppCxUnfinishedJobIcons = (cardDoc) => {
     if (!cardDoc || typeof cardDoc.querySelectorAll !== "function") return [];
     try {
@@ -9598,14 +9783,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
 
-  const ppCxAdvanceSnapshot = (doc, cardDoc) => {
-    const tab = ppCxTaskTab(doc);
-    const frame = document.querySelector("iframe#iframe") || document.querySelector("iframe");
-    const tabKey = tab && tab.getAttribute
-      ? `${tab.getAttribute("cardid") || ""}:${(tab.textContent || "").trim()}`
-      : "";
-    return [window.location.href, tabKey, frame ? frame.src || "" : "", ppCxUnfinishedJobIcons(cardDoc).length].join("|");
-  };
+  const ppCxAdvanceSig = (cardDoc) => `${ppCxContentFrameKey()}|${ppCxUnfinishedJobIcons(cardDoc).length}`;
 
   const ppCxDeskNotify = (title, body) => ppDeskNotify(title, body, "pp-cx-notice");
 
@@ -9639,12 +9817,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       }
     }
     if (!button) return "missing";
-
-    if (ppCxUnfinishedJobIcons(cardDoc).length) {
-      await wait(3);
-      if (!isCurrent()) return "changed";
-      if (ppCxUnfinishedJobIcons(cardDoc).length) return "locked";
-    }
 
     button.click();
     if (confirmation) return "clicked";
@@ -9907,27 +10079,30 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           ppCxQueueInstance?.ownsCurrentCourse() ? "queue" :
             readCxParamValue(PP_KEY.CHAPTER, PP_KEY.AUTO_NEXT, true) ? "normal" : "off";
         const advance = async () => {
-          const before = ppCxAdvanceSnapshot(document, cardDoc);
-          if (_advanceLockedSig && _advanceLockedSig === before) return;
+          if (_advanceLockedSig && _advanceLockedSig === ppCxAdvanceSig(cardDoc)) return;
+          const frameBefore = ppCxContentFrameKey();
           const result = await ppCxAdvanceTaskPage({
             doc: document, cardDoc, wait: delay, isCurrent, onLogin, getMode,
             onEnd: () => ppCxQueueInstance?.noteStudyEnd(href)
           });
-          let jumpBlocked = result === "locked";
-          if (!jumpBlocked && result === "clicked") {
-            let after = ppCxAdvanceSnapshot(document, cardDoc);
-            for (let attempt = 0; attempt < 16 && after === before; attempt++) {
-              await delay(0.5);
-              after = ppCxAdvanceSnapshot(document, cardDoc);
+          let jumpBlocked = false;
+          if (result === "clicked") {
+            jumpBlocked = true;
+            for (let attempt = 0; attempt <= 16; attempt++) {
+              if (attempt) await delay(0.5);
+              const frameAfter = ppCxContentFrameKey();
+              if (frameAfter && frameAfter !== frameBefore) {
+                jumpBlocked = false;
+                break;
+              }
             }
-            jumpBlocked = after === before;
           }
           if (jumpBlocked) {
-            const signature = ppCxAdvanceSnapshot(document, cardDoc);
+            const signature = ppCxAdvanceSig(cardDoc);
             if (signature !== _advanceLockedSig) {
               _advanceLockedSig = signature;
-              logStore.addLog("下一节任务点尚未解锁：本页还有未完成任务点，已停止自动切换。请在页面上完成并提交当前任务点后，手动点「下一节」继续", "warning");
-              ppCxDeskNotify("网课小助手", "学习通下一节任务点未解锁，已暂停自动切换，请先完成当前任务点");
+              logStore.addLog("点击「下一节」后页面未跳转：可能本页还有未完成任务点（视频未播完或测验未提交），已停止自动切换。请确认当前任务点已完成并提交后，手动点「下一节」继续", "warning");
+              ppCxDeskNotify("网课小助手", "学习通「下一节」未跳转，已暂停自动切换，请确认当前任务点已完成并提交");
             }
           }
           if (result === "held" && isCurrent()) {
@@ -19997,7 +20172,7 @@ function createPPZhsQueue(options = {}) {
           id: "config-panel",
           icon: "sliders",
           component: ScriptSetting,
-          props: { "global-config": configStore }
+          props: { "global-config": configStore, active: () => activeTab.value === "config-panel" }
         },
         {
           label: "AI问答",
