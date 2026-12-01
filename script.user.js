@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.6.2
+// @version      4.6.3
 // @author       PIAOPIAO
 // @description  🎓网课自动答题/视频助手｜超星学习通·知到智慧树·雨课堂｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜免费题库+Claude/ChatGPT/Gemini/DeepSeek等7款AI双重校验｜手机平板可用｜免费开源持续更新
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -3244,7 +3244,8 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         const workType = configStoreRef.platformName === "zhs" ? "zhs" : "cx";
         _GM_xmlhttpRequest({
           method: "GET",
-          url: getRandomServer() + "?token=" + encodeURIComponent(token || '') + "&userId=" + encodeURIComponent(userId) + "&fid=" + encodeURIComponent(getFid()) + "&workType=" + encodeURIComponent(workType),
+          url: getRandomServer() + "?userId=" + encodeURIComponent(userId) + "&fid=" + encodeURIComponent(getFid()) + "&workType=" + encodeURIComponent(workType),
+          headers: token ? { Authorization: "Bearer " + token } : undefined,
           timeout: 10000,
           onload: (response) => {
             pingDelay.value = Date.now() - startTime;
@@ -4315,7 +4316,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           return;
         }
         const usePage = Math.max(1, parseInt(targetPage, 10) || 1);
-        let url = getRandomServer() + "/usage-records?token=" + encodeURIComponent(token) + "&page=" + usePage + "&size=" + pageSize.value;
+        let url = getRandomServer() + "/usage-records?page=" + usePage + "&size=" + pageSize.value;
         if (modeFilter.value) url += "&mode=" + encodeURIComponent(modeFilter.value);
         if (pendingQuery?.url === url) return;
         cancelQuery();
@@ -4350,7 +4351,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         };
         try {
           request.handle = _GM_xmlhttpRequest({
-            method: "GET", url, timeout: 10000, onload: onLoad,
+            method: "GET", url, headers: { Authorization: "Bearer " + token }, timeout: 10000, onload: onLoad,
             onerror: () => fail("网络异常，无法连接服务器"),
             ontimeout: () => fail("查询超时，请稍后重试"),
             onabort: () => fail("查询已取消")
@@ -5000,7 +5001,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         !!error && error.name !== "AbortError" &&
         (error instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(error.message || "")));
 
-      const aiJsonViaExtension = (url, method, body) => new Promise((resolve, reject) => {
+      const aiJsonViaExtension = (url, method, body, token) => new Promise((resolve, reject) => {
         if (typeof _GM_xmlhttpRequest !== "function") {
           reject(new Error("当前页面限制了网络请求，且环境不支持 GM_xmlhttpRequest。"));
           return;
@@ -5008,9 +5009,11 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         _GM_xmlhttpRequest({
           method,
           url,
-          headers: body
-            ? { "Content-Type": "application/json", Accept: "application/json" }
-            : { Accept: "application/json" },
+          headers: {
+            ...(body ? { "Content-Type": "application/json" } : {}),
+            Accept: "application/json",
+            ...(token ? { Authorization: "Bearer " + token } : {})
+          },
           data: body ? JSON.stringify(body) : undefined,
           timeout: AI_JSON_TIMEOUT_MS,
           onload: (response) => resolve({
@@ -5023,20 +5026,23 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         });
       });
 
-      const aiJsonRequest = async (url, { method = "GET", body = null } = {}) => {
+      const aiJsonRequest = async (url, { method = "GET", body = null, token = null } = {}) => {
+        const authHeaders = token ? { Authorization: "Bearer " + token } : {};
         try {
           const response = await fetch(url, {
             method,
-            headers: body
-              ? { "Content-Type": "application/json", Accept: "application/json" }
-              : { Accept: "application/json" },
+            headers: {
+              ...(body ? { "Content-Type": "application/json" } : {}),
+              Accept: "application/json",
+              ...authHeaders
+            },
             body: body ? JSON.stringify(body) : undefined,
             cache: "no-store"
           });
           return { ok: response.ok, status: response.status, raw: await response.text() };
         } catch (error) {
           if (!isAiNetworkBlocked(error)) throw error;
-          return aiJsonViaExtension(url, method, body);
+          return aiJsonViaExtension(url, method, body, token);
         }
       };
 
@@ -5539,8 +5545,8 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         deletePending.value = false;
         notice.value = null;
         try {
-          const sessionUrl = getAiChatServer() + "/ai/chat/session?id=" + encodeURIComponent(sid) + "&token=" + encodeURIComponent(token.value);
-          const response = await aiJsonRequest(sessionUrl, { method: "GET" });
+          const sessionUrl = getAiChatServer() + "/ai/chat/session?id=" + encodeURIComponent(sid);
+          const response = await aiJsonRequest(sessionUrl, { method: "GET", token: token.value });
           if (seq !== historySeq) return;
           const raw = response.raw;
           if (seq !== historySeq) return;
@@ -5645,8 +5651,8 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         abortStream(true);
         deleting.value = true;
         try {
-          const deleteUrl = getAiChatServer() + "/ai/chat/session?id=" + encodeURIComponent(id) + "&token=" + encodeURIComponent(token.value);
-          const response = await aiJsonRequest(deleteUrl, { method: "DELETE" });
+          const deleteUrl = getAiChatServer() + "/ai/chat/session?id=" + encodeURIComponent(id);
+          const response = await aiJsonRequest(deleteUrl, { method: "DELETE", token: token.value });
           const raw = response.raw;
           const data = parseJson(raw);
           const codeValue = data && typeof data === "object" && data.code !== undefined ? data.code : null;
