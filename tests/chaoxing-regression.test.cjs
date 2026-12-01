@@ -211,6 +211,30 @@ test('queue verifies course completion only on the final task tab', async () => 
   assert.equal(target.clicks + confirm.clicks, 0);
 });
 
+test('normal mode reports course completion only when the nav has no usable next section', async () => {
+  const nav = ({ nextVisible = false, prevVisible = true } = {}) => {
+    const nextEl = button({ style: { display: nextVisible ? 'block' : 'none' } });
+    const prevEl = button({ textContent: '上一节', style: { display: prevVisible ? 'block' : 'none' } });
+    return {
+      title: '',
+      querySelector: (selector) => ({ '#prevNextFocusNext': nextEl, '#prevNextFocusPrev': prevEl }[selector] || null),
+      querySelectorAll: (selector) => ({
+        [next]: nextVisible ? [nextEl] : [],
+        [tabs]: [activeClass(true)]
+      }[selector] || []),
+      defaultView: { getComputedStyle: () => ({}) }
+    };
+  };
+  const run = (doc) => advance({
+    doc, getMode: () => 'normal', isCurrent: () => true,
+    wait: async () => {}, onEnd: assert.fail, onLogin: assert.fail
+  });
+
+  assert.equal(await run(nav()), 'end');
+  assert.equal(await run(nav({ prevVisible: false })), 'missing');
+  assert.equal(await run(nav({ nextVisible: true })), 'clicked');
+});
+
 const portal = 'https://mooc1-1.chaoxing.com';
 const study = 'https://mooc1.chaoxing.com/mycourse/studentstudy?courseid=10&clazzid=20&cpi=30&chapterId=40';
 const course = portal + '/mycourse/stu?courseid=10&clazzid=20&cpi=30&enc=abc';

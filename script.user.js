@@ -9811,6 +9811,13 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     return null;
   };
 
+  const ppCxAtLastSection = (doc) => {
+    const prev = doc.querySelector("#prevNextFocusPrev");
+    if (!prev || !ppCxCanClickNext(doc, prev)) return false;
+    const next = doc.querySelector("#prevNextFocusNext");
+    return !next || !ppCxCanClickNext(doc, next);
+  };
+
   const ppCxTaskTab = (doc) => doc.querySelector("#prev_tab .prev_ul li.active");
 
   const ppCxContentFrameKey = () => {
@@ -9864,7 +9871,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         return "end";
       }
     }
-    if (!button) return "missing";
+    if (!button) return finalTab && ppCxAtLastSection(doc) ? "end" : "missing";
 
     button.click();
     if (confirmation) return "clicked";
@@ -10042,6 +10049,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     let _lastTaskIdentity = "";
     let _resumeAdvance = null;
     let _advanceLockedSig = "";
+    let _advanceEndSig = "";
 
     window.__getAnswerTaskId__ = () => _globalTaskId;
 
@@ -10167,7 +10175,15 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
             };
           }
           if (result === "off") logStore.addLog("自动切换已关闭，请手动切换章节", "warning");
-          if (result === "missing") logStore.addLog("未找到可用的下一任务按钮，请检查章节目录", "info");
+          if (result === "end") {
+            const endSig = ppCxAdvanceSig(cardDoc);
+            if (endSig !== _advanceEndSig) {
+              _advanceEndSig = endSig;
+              logStore.addLog("本节任务点已全部完成，当前已是本课程最后一节，没有可跳转的下一节", "success");
+              ppCxDeskNotify("网课小助手", "学习通本节任务已全部完成：当前已是最后一节，无需再切换");
+            }
+          }
+          if (result === "missing") logStore.addLog("未找到可用的下一节按钮，自动切换已停止；若本页已是最后一节可忽略，否则请等目录加载完成后重试", "info");
         };
         _currentWatchSubscription = rxjs.from(classified).pipe(rxjs.concatMap(({ iframe, type }) => executeFrame(iframe, type))).subscribe({
           complete: async () => {
