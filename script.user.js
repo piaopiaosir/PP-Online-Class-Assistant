@@ -1831,10 +1831,45 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   const PP_SCRIPT_UPDATE_URL = 'https://scriptcat.org/scripts/code/5597/%7C%F0%9F%A5%87PP%E7%BD%91%E8%AF%BE%E5%B0%8F%E5%8A%A9%E6%89%8B%7C%E9%A3%98%E9%A3%98%7C.user.js';
   const PP_SCRIPT_META_URL = 'https://scriptcat.org/scripts/code/5597/%7C%F0%9F%A5%87PP%E7%BD%91%E8%AF%BE%E5%B0%8F%E5%8A%A9%E6%89%8B%7C%E9%A3%98%E9%A3%98%7C.meta.js';
   const PP_SCRIPT_VERSION_SOURCES = [
-    { url: PP_SCRIPT_GH_PROXY_URL, range: 'bytes=0-8191', updateUrl: PP_SCRIPT_GH_PROXY_URL, timeout: 10000 },
+    { url: PP_SCRIPT_GH_PROXY_URL, prefix: true, updateUrl: PP_SCRIPT_GH_PROXY_URL, timeout: 20000 },
     { url: PP_SCRIPT_META_URL, updateUrl: PP_SCRIPT_UPDATE_URL, timeout: 30000 },
     { url: PP_SCRIPT_CDN_URL, updateUrl: PP_SCRIPT_CDN_URL, timeout: 20000 },
   ];
+
+  const PP_VERSION_RE = /\/\/\s*@version\s+(\d+\.\d+\.\d+)/;
+  const PP_VERSION_PREFIX_BYTES = 64 * 1024;
+  const readVersionPrefix = async (url, timeout) => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        cache: "no-store",
+        ...(controller ? { signal: controller.signal } : {})
+      });
+      const status = Number(response && response.status) || 0;
+      if (status !== 200 && status !== 206) throw new Error("HTTP " + status);
+      const reader = response.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
+      if (!reader || typeof TextDecoder !== "function") return response.text();
+      const decoder = new TextDecoder();
+      let text = "";
+      let bytes = 0;
+      try {
+        while (bytes < PP_VERSION_PREFIX_BYTES) {
+          const chunk = await reader.read();
+          if (!chunk || chunk.done) break;
+          bytes += chunk.value ? chunk.value.length : 0;
+          text += decoder.decode(chunk.value, { stream: true });
+          if (PP_VERSION_RE.test(text)) break;
+        }
+      } finally {
+        try { await reader.cancel(); } catch (e) {}
+      }
+      return text;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
 
   let _ppScriptVersionPromise = null;
   let _ppScriptVersionResult = null;
@@ -1865,36 +1900,18 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         next();
       };
 
-      if (source.range && typeof fetch === "function") {
-        const controller = typeof AbortController === "function" ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), source.timeout) : null;
-        fetch(source.url, {
-          method: "GET",
-          headers: { Range: source.range },
-          cache: "no-store",
-          ...(controller ? { signal: controller.signal } : {})
-        }).then((response) => {
-          if (timer) clearTimeout(timer);
-          const status = Number(response && response.status) || 0;
-          if (status !== 200 && status !== 206) {
-            fail();
-            return null;
-          }
-          return response.text().then((text) => {
-            const versionMatch = String(text || "").match(/\/\/\s*@version\s+(\d+\.\d+\.\d+)/);
-            if (versionMatch && versionMatch[1]) succeed(versionMatch[1]);
-            else fail();
-          });
-        }).catch(() => {
-          if (timer) clearTimeout(timer);
-          fail();
-        });
+      if (source.prefix && typeof fetch === "function") {
+        readVersionPrefix(source.url, source.timeout).then((text) => {
+          const versionMatch = String(text || "").match(PP_VERSION_RE);
+          if (versionMatch && versionMatch[1]) succeed(versionMatch[1]);
+          else fail();
+        }).catch(() => fail());
         return;
       }
 
       const options = {
         method: "GET",
-        url: source.range ? source.url : source.url + (source.url.includes("?") ? "&" : "?") + "t=" + Date.now(),
+        url: source.url + (source.url.includes("?") ? "&" : "?") + "t=" + Date.now(),
         timeout: source.timeout,
         onload: (response) => {
           try {
@@ -1915,7 +1932,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         ontimeout: fail
       };
       options.headers = { "Cache-Control": "no-cache", "Pragma": "no-cache" };
-      if (source.range) options.headers.Range = source.range;
       try {
         _GM_xmlhttpRequest(options);
       } catch (e) {
