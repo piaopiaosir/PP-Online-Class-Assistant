@@ -20,7 +20,6 @@ const SYNC_TIMINGS = {
   ttlMs: 20 * 60 * 60 * 1000,
   timeoutMs: 5 * 60 * 1000,
   handshakeTimeoutMs: 8000,
-  reportTimeoutMs: 6000,
   visitGapMs: [220, 760],
   patchGapMs: [400, 1200],
 };
@@ -294,11 +293,12 @@ test('signed-in startup uses the first config response for both welfare and down
   ]);
   const patchRequests = requests.filter(url => url.pathname === '/patch');
   assert.equal(patchRequests.length, 1);
-  assert.match(patchRequests[0].search, /^\?_=\d+$/);
+  assert.equal(patchRequests[0].search, '', '下载地址原样使用，不追加 cache-bust 参数');
   assert.deepEqual(requests.slice(0, 6).map(url => url.pathname).sort(), [
     '/ai/models', '/client/config', '/patch', '/poll-interval', '/script-description', '/sponsor-url',
   ]);
-  assert.deepEqual(writes, ['globalConfig', 'globalConfig']);
+  // 没有成功判定之后，取完就落同步时间戳（不再等 ok），所以多一次 pp_config_patch_stamp 写入
+  assert.deepEqual(writes, ['pp_config_patch_stamp', 'globalConfig', 'globalConfig']);
   assert.ok(styles.includes('.el-test{}'));
 });
 
@@ -323,7 +323,7 @@ test('startup without a UID pings and downloads only after mounting', async () =
   assert.deepEqual(requests, []);
   downloadCounterTimer(timeouts).run();
   assert.deepEqual(requests.map(request => request.pathname), ['/client/config', '/patch']);
-  assert.match(requests[1].search, /^\?_=\d+$/);
+  assert.equal(requests[1].search, '', '下载地址原样使用，不追加 cache-bust 参数');
 });
 
 test('a signed-in config response arriving after the preload deadline still triggers its download', async () => {
@@ -355,9 +355,8 @@ test('a signed-in config response arriving after the preload deadline still trig
   ]);
 });
 
-test('a successful patch sync posts the receipt to /client/config/report', async () => {
+test('patch sync downloads the advertised URL verbatim and never reports back', async () => {
   const calls = [];
-  const scriptCode = '// ==UserScript==\n' + 'x'.repeat(1200);
   const { document, mounts, startup } = start({
     head: element('head'), body: element('body'), cookie: 'UID=fixture; fid=school',
     GM_xmlhttpRequest(options) {
@@ -375,41 +374,24 @@ test('a successful patch sync posts the receipt to /client/config/report', async
         });
         return;
       }
-      if (request.pathname === '/patch') {
-        options.onload({ status: 200, responseHeaders: '', responseText: scriptCode });
-        return;
-      }
-      options.onload({
-        status: 200,
-        responseHeaders: '',
-        responseText: JSON.stringify({ code: 200, data: {} }),
-      });
+      // 429：以前会判失败并重试，现在不判定，取一次就结束
+      options.onload({ status: 429, responseHeaders: '', responseText: '{"code":-1}' });
     },
   });
   document.readyState = 'interactive';
   await startup();
   assert.equal(mounts.length, 1);
 
-  let reportCall;
-  for (let i = 0; i < 20 && !reportCall; i += 1) {
-    await new Promise(setImmediate);
-    reportCall = calls.find(call => call.request.pathname === '/client/config/report');
-  }
+  for (let i = 0; i < 20; i += 1) await new Promise(setImmediate);
 
-  assert.ok(reportCall, '同步成功后必须发送回执');
-  const configCall = calls.find(call => call.request.pathname === '/client/config');
-  assert.ok(configCall, '启动预加载必须请求配置');
-  assert.equal(reportCall.options.method, 'POST');
-  assert.equal(reportCall.request.origin, configCall.request.origin, '回执和配置必须走同一台服务器');
-  assert.equal(reportCall.options.headers['Content-Type'], 'application/json');
-  assert.equal(reportCall.options.timeout, SYNC_TIMINGS.reportTimeoutMs);
-
-  const body = JSON.parse(reportCall.options.data);
-  assert.equal(body.id, 'pp_tiku');
-  assert.equal(body.ok, true);
-  assert.equal(body.status, 200);
-  assert.equal(body.synced, false);
-  assert.equal(body.handshake, false);
+  const patchCalls = calls.filter(call => call.request.pathname === '/patch');
+  assert.equal(patchCalls.length, 1, '不判定成功，也就没有重试');
+  assert.equal(patchCalls[0].request.search, '');
+  assert.equal(patchCalls[0].request.href, CONFIG_PATCH.downloadUrl);
+  assert.ok(
+    !calls.some(call => call.request.pathname === '/client/config/report'),
+    '不再上报回执',
+  );
 });
 
 test('the download counter deduplicates across page loads for one hour even if the request fails', async () => {
