@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.6.3
+// @version      4.6.4
 // @author       PIAOPIAO
 // @description  🎓网课自动答题/视频助手｜超星学习通·知到智慧树·雨课堂｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜免费题库+Claude/ChatGPT/Gemini/DeepSeek等7款AI双重校验｜手机平板可用｜免费开源持续更新
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -9766,16 +9766,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   const ppCxTaskTab = (doc) => doc.querySelector("#prev_tab .prev_ul li.active");
 
   const ppCxContentFrameKey = () => {
-    const frame = document.querySelector("iframe#iframe") || document.querySelector("iframe");
-    const src = frame ? String(frame.src || "") : "";
-    if (src && !src.startsWith("javascript:")) {
-      try {
-        const knowledgeId = new URL(src).searchParams.get("knowledgeid");
-        if (knowledgeId) return `knowledgeid:${knowledgeId}`;
-      } catch (e) {}
-      return src;
-    }
-    return src ? "" : window.location.href;
+    const chapterId = (String(window.location.search).match(/[?&]chapterId=(\d+)/) || [])[1] || "";
+    const tab = ppCxTaskTab(document);
+    const tabCard = tab && tab.getAttribute ? String(tab.getAttribute("cardid") || "") : "";
+    return `${chapterId}|${tabCard}`;
   };
 
   const ppCxUnfinishedJobIcons = (cardDoc) => {
@@ -10094,12 +10088,16 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           let jumpBlocked = false;
           if (result === "clicked") {
             jumpBlocked = true;
-            for (let attempt = 0; attempt <= 16; attempt++) {
+            for (let attempt = 0; attempt <= 20; attempt++) {
               if (attempt) await delay(0.5);
               const frameAfter = ppCxContentFrameKey();
               if (frameAfter && frameAfter !== frameBefore) {
                 jumpBlocked = false;
                 break;
+              }
+              const confirm = ppCxIncompleteTaskNext(document);
+              if (confirm) {
+                try { confirm.click(); } catch (e) {}
               }
             }
           }
