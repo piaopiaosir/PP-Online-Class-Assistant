@@ -309,9 +309,10 @@ const LAYOUT_CSS = `@keyframes ppFade{from{opacity:0;transform:translateY(-3px);
 .pp-ai-check{display:flex;align-items:center;gap:8px;min-height:28px;}
 .pp-ai-check-text{flex:1;min-width:0;font-size:10.5px;color:var(--pp-text-2);}
 .pp-ai-tip{margin-top:6px;font-size:9px;line-height:1.55;color:var(--pp-text-4);}
+.pp-ai-hint{display:flex;align-items:flex-start;gap:6px;font-size:10px;line-height:1.55;color:var(--pp-text-2);}
+.pp-ai-hint svg{flex:none;margin-top:1px;}
 .pp-hint{display:flex;align-items:flex-start;gap:5px;margin:6px 1px 2px;padding:6px 8px;border-radius:8px;background:var(--pp-surface);border:1px solid var(--pp-line-soft);color:#64748b;font-size:9.5px;line-height:1.5;}
 .pp-hint.warn{background:var(--pp-warning-bg);border-color:var(--pp-warning-line);color:#92400e;}
-.pp-hint.pp-hint-card{margin:6px 1px 8px;padding:8px 10px;gap:6px;border-radius:10px;border:1px solid var(--pp-line);background:var(--pp-surface-2);color:var(--pp-text-2);font-size:10px;line-height:1.55;align-items:center;}
 .pp-hint.ok{background:var(--pp-success-bg);border-color:var(--pp-success-line);color:#0b7a46;}
 .pp-hint svg{flex:none;margin-top:1px;}
 
@@ -2858,7 +2859,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const ppHint = (text, opts) => {
     const o = opts || {};
-    return vue.h("div", { class: ["pp-hint", o.tone || "", o.card ? "pp-hint-card" : ""] }, [
+    return vue.h("div", { class: ["pp-hint", o.tone || ""] }, [
       ppIcon(o.icon || "info", 11),
       vue.h("span", null, text)
     ]);
@@ -3928,6 +3929,8 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         });
         const normalModeParam = getParam(part, PP_KEY.NORMAL_MODE);
         const showReview = normalModeParam ? !!normalModeParam.value : !active;
+        const verifyParam = getParam(part, PP_KEY.VERIFY);
+        const showVerifyTip = !!(verifyParam && verifyParam.value);
         return vue.h(vue.Fragment, null, [
           vue.h("div", { class: ["pp-ai-fold", active ? "" : "is-off"] }, [
             vue.h("div", { class: "pp-ai-fold-inner" }, [
@@ -3985,6 +3988,16 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
                 ])
               ])
             ])
+          ]),
+          vue.h("div", { class: ["pp-ai-fold", showVerifyTip ? "" : "is-off"] }, [
+            vue.h("div", { class: "pp-ai-fold-inner" }, [
+              vue.h("div", { class: "pp-ai" }, [
+                vue.h("div", { class: "pp-ai-hint" }, [
+                  ppIcon("alert", 12),
+                  vue.h("span", null, "校验模式会同时请求题库与 AI，答题次数多倍消耗、耗时更长")
+                ])
+              ])
+            ])
           ])
         ]);
       };
@@ -3999,10 +4012,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           const autoSubmitHint = AUTO_SUBMIT_HINTS[configStore.platformName];
           if (autoSubmit && autoSubmit.value && autoSubmitHint) {
             hints.push(ppHint(autoSubmitHint, { tone: "warn", icon: "alert" }));
-          }
-          const verify = getParam(part, PP_KEY.VERIFY);
-          if (verify && verify.value) {
-            hints.push(ppHint("校验模式会同时请求题库与 AI，答题次数多倍消耗、耗时更长", { icon: "alert", card: true }));
           }
           const web = getParam(part, PP_KEY.WEB_SEARCH);
           if (aiActive(part) && web && web.value) {
