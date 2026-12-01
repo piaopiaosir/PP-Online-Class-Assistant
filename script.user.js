@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.6.8
+// @version      4.6.9
 // @author       PIAOPIAO
 // @description  (´-ω-`)《题库免费、AI 双校验，这合理吗？》｜超星学习通·知到智慧树·雨课堂｜Claude/ChatGPT/Gemini/DeepSeek等N款AI都支持哦｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜手机平板可用｜
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -1018,20 +1018,23 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   if (window.self !== window.top) {
     const currentHref = window.location.href;
-    const inFrameAnswerPage = /(?:reversionteststart|dohomeworknew|dowork|dotest)/i.test(currentHref)
-      || /\/exam\/preview(?:[?#]|$)/i.test(currentHref);
-    const inFramePracticePage = currentHref.includes("answerQuestion2");
-    if (ppInstallHikePreview() || (!inFramePracticePage && !inFrameAnswerPage)) return;
-    if (inFrameAnswerPage || inFramePracticePage) {
-      const askTopToHide = () => {
-        try {
-          window.top.postMessage({ source: "chaoxing-helper-iframe", action: "closePanel" }, "*");
-        } catch (e) {}
-      };
-      askTopToHide();
-      setTimeout(askTopToHide, 1000);
-      setTimeout(askTopToHide, 3000);
-    }
+    if (ppInstallHikePreview()) return;
+                const inFrameExamApp = /\/exam-ans\//i.test(currentHref)
+      && (/(?:reversionteststart|dohomeworknew|dowork|dotest)/i.test(currentHref)
+        || /\/exam\/preview(?:[?#]|$)/i.test(currentHref));
+                const parentHref = String(document.referrer || "");
+    const inFramePracticeApp = currentHref.includes("answerQuestion2")
+      && !!parentHref
+      && !/\/knowledge\/|studentstudy/i.test(parentHref);
+    if (!inFrameExamApp && !inFramePracticeApp) return;
+        const askTopToHide = () => {
+      try {
+        window.top.postMessage({ source: "chaoxing-helper-iframe", action: "closePanel" }, "*");
+      } catch (e) {}
+    };
+    askTopToHide();
+    setTimeout(askTopToHide, 1000);
+    setTimeout(askTopToHide, 3000);
   }
 
   var _GM_getResourceText = typeof GM_getResourceText === "function" ? GM_getResourceText : undefined;
@@ -19946,7 +19949,7 @@ function createPPZhsQueue(options = {}) {
     notes: useCxExamNotesTipLogic,
   };
 
-  const useCxPracticeHostLogic = () => {};
+    const useCxPracticeHostLogic = () => {};
 
   const cxLogicRules = [
     { keyword: "/mycourse/studentstudy", logic: useCxChapterLogic },
