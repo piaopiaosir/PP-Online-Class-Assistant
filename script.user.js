@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.6.4
+// @version      4.6.5
 // @author       PIAOPIAO
 // @description  🎓网课自动答题/视频助手｜超星学习通·知到智慧树·雨课堂｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜免费题库+Claude/ChatGPT/Gemini/DeepSeek等7款AI双重校验｜手机平板可用｜免费开源持续更新
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -311,6 +311,7 @@ const LAYOUT_CSS = `@keyframes ppFade{from{opacity:0;transform:translateY(-3px);
 .pp-ai-tip{margin-top:6px;font-size:9px;line-height:1.55;color:var(--pp-text-4);}
 .pp-hint{display:flex;align-items:flex-start;gap:5px;margin:6px 1px 2px;padding:6px 8px;border-radius:8px;background:var(--pp-surface);border:1px solid var(--pp-line-soft);color:#64748b;font-size:9.5px;line-height:1.5;}
 .pp-hint.warn{background:var(--pp-warning-bg);border-color:var(--pp-warning-line);color:#92400e;}
+.pp-hint.pp-hint-card{margin:6px 1px 8px;padding:8px 10px;gap:6px;border-radius:10px;border:1px solid var(--pp-line);background:var(--pp-surface-2);color:var(--pp-text-2);font-size:10px;line-height:1.55;align-items:center;}
 .pp-hint.ok{background:var(--pp-success-bg);border-color:var(--pp-success-line);color:#0b7a46;}
 .pp-hint svg{flex:none;margin-top:1px;}
 
@@ -1010,7 +1011,20 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   if (window.self !== window.top) {
     const currentHref = window.location.href;
-    if (ppInstallHikePreview() || !currentHref.includes("answerQuestion2")) return;
+    const inFrameAnswerPage = /(?:reversionteststart|dohomeworknew|dowork|dotest)/i.test(currentHref)
+      || /\/exam\/preview(?:[?#]|$)/i.test(currentHref);
+    const inFramePracticePage = currentHref.includes("answerQuestion2");
+    if (ppInstallHikePreview() || (!inFramePracticePage && !inFrameAnswerPage)) return;
+    if (inFrameAnswerPage || inFramePracticePage) {
+      const askTopToHide = () => {
+        try {
+          window.top.postMessage({ source: "chaoxing-helper-iframe", action: "closePanel" }, "*");
+        } catch (e) {}
+      };
+      askTopToHide();
+      setTimeout(askTopToHide, 1000);
+      setTimeout(askTopToHide, 3000);
+    }
   }
 
   var _GM_getResourceText = typeof GM_getResourceText === "function" ? GM_getResourceText : undefined;
@@ -2844,7 +2858,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const ppHint = (text, opts) => {
     const o = opts || {};
-    return vue.h("div", { class: ["pp-hint", o.tone || ""] }, [
+    return vue.h("div", { class: ["pp-hint", o.tone || "", o.card ? "pp-hint-card" : ""] }, [
       ppIcon(o.icon || "info", 11),
       vue.h("span", null, text)
     ]);
@@ -3988,7 +4002,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           }
           const verify = getParam(part, PP_KEY.VERIFY);
           if (verify && verify.value) {
-            hints.push(ppHint("校验模式会同时请求题库与 AI，答题次数多倍消耗、耗时更长", { tone: "warn", icon: "alert" }));
+            hints.push(ppHint("校验模式会同时请求题库与 AI，答题次数多倍消耗、耗时更长", { icon: "alert", card: true }));
           }
           const web = getParam(part, PP_KEY.WEB_SEARCH);
           if (aiActive(part) && web && web.value) {
@@ -17864,29 +17878,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       logStore.addLog("用户悉知：使用脚本即为完全同意用户协议", "success");
       logStore.addLog("请不要多个脚本同时使用；如果脚本出现异常，请使用谷歌浏览器", "warning");
 
-      const useCxPracticeIframeWatcher = () => {
-    const logStore = useLogStore();
-    const practiceKey = "/page/quiz/stu/answerQuestion2";
-    const storageKey = (url) => `pp-opened-practice-iframe:${url}`;
-    const scan = () => {
-      try {
-        const iframe = Array.from(document.querySelectorAll("iframe")).find((frame) => {
-          const src = frame.getAttribute("src") || frame.src || "";
-          return src.includes(practiceKey);
-        });
-        if (!iframe) return;
-        const raw = iframe.getAttribute("src") || iframe.src || "";
-        let url = raw;
-        try { url = new URL(raw, window.location.href).href; } catch (e) {}
-        if (!url || sessionStorage.getItem(storageKey(url))) return;
-        sessionStorage.setItem(storageKey(url), "1");
-        window.open(url, "_blank");
-        logStore.addLog("检测到随堂练习 iframe，已尝试在新窗口打开", "primary");
-      } catch (e) {}
-    };
-    scan();
-    setInterval(scan, 1000);
-  };
 
   const useCxExamNotesTipLogic = () => {
     const logStore = useLogStore();
@@ -19940,17 +19931,16 @@ function createPPZhsQueue(options = {}) {
     notes: useCxExamNotesTipLogic,
   };
 
+  const useCxPracticeHostLogic = () => {};
+
   const cxLogicRules = [
     { keyword: "/mycourse/studentstudy", logic: useCxChapterLogic },
     { keyword: "/knowledge/start", logic: useCxChapterLogic },
     { keyword: "/ztnodedetailcontroller/visitnodedetail", logic: useCxAutoReadLogic },
     { keyword: "/course/", logic: useCxAutoReadLogic },
     { keyword: "/plaza", logic: useCxPlazaTipLogic },
-    {
-      keyword: "mycourse/stu?courseid",
-      logic: useCxPracticeIframeWatcher
-    },
-    { keyword: "/page/active/stuActiveList", logic: useCxPracticeIframeWatcher },
+    { keyword: "mycourse/stu?courseid", logic: useCxPracticeHostLogic },
+    { keyword: "/page/active/stuActiveList", logic: useCxPracticeHostLogic },
     { keyword: "answerQuestion2", logic: useStuActiveLogic }
   ];
 
