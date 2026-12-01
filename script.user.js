@@ -2787,8 +2787,8 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   const ppIcon = (name, size) => vue.h(PpIcon, { name, size: size || 15 });
 
   const PP_LOGO_SOURCES = [
-    "https://scriptcat.org/api/v2/scripts/5597/icon/thumb/64?t=1793777938",
-    "https://tuchuang-1310788589.cos.ap-guangzhou.myqcloud.com/_selftest/icon.webp"
+    "https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/icon.png",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/piaopiaosir/pp-course-assistant/main/icon.png"
   ];
   let ppLogoSourceIndex = 0;
   const PpLogo = vue.defineComponent({
