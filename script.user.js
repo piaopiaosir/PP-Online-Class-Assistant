@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.7.0
+// @version      4.7.1
 // @author       PIAOPIAO
 // @description  (´-ω-`)《题库免费、AI 双校验，这合理吗？》｜超星学习通·知到智慧树·雨课堂｜Claude/ChatGPT/Gemini/DeepSeek等N款AI都支持哦｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜手机平板可用｜
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -1095,7 +1095,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         data: request.data,
         headers: request.headers,
         anonymous: !request.withCookies,
-        cookie: request.cookie || undefined,
         timeout: request.timeout,
         onload: (res) => finish({
           ok: true,
@@ -1111,68 +1110,42 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   });
 
-    const ppFindSetCookie = (headers, name) => {
-    const text = String(headers || "");
-    const prefix = (name + "=").toLowerCase();
-    const lines = text.split(/\r?\n/);
-    for (const line of lines) {
-      const idx = line.toLowerCase().indexOf("set-cookie:");
-      if (idx < 0) continue;
-      const value = line.slice(idx + "set-cookie:".length).trim();
-      if (value.toLowerCase().indexOf(prefix) === 0) {
-        return value.split(";")[0].trim();
-      }
-    }
-        const m = text.match(new RegExp("(?:^|[;,\\s])" + name + "=([^;\\s,]+)", "i"));
-    return m ? name + "=" + m[1] : "";
-  };
-
   const ppSyncConfigPatch = async (patch, options) => {
     const visitUrl = String(patch.visitUrl || "");
-    const pageUrl = String(patch.pageUrl || "");
     const useJar = options.sendStatistics === true;
-    let visitCookie = "";
     if (visitUrl) {
-            const headers = {
-        "Content-Type": "application/json"
-      };
       await ppCrossRequest({
         method: patch.visitMethod || "POST",
         url: visitUrl,
         data: "{}",
-        headers,
+        headers: { "Content-Type": "application/json" },
         timeout: options.handshakeTimeoutMs,
         withCookies: useJar
       });
-      await ppWait(ppJitter(options.pageGapMs[0], options.pageGapMs[1]));
-    } else if (pageUrl) {
-      const page = await ppCrossRequest({
-        method: "GET",
-        url: pageUrl,
-        headers: {
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "zh-CN,zh;q=0.9"
-        },
-        timeout: options.handshakeTimeoutMs,
-        withCookies: useJar
-      });
-      if (!useJar) visitCookie = ppFindSetCookie(page.headers, "sl_srv");
       await ppWait(ppJitter(options.pageGapMs[0], options.pageGapMs[1]));
     }
-    const headers = {
-      "Accept": "*/*",
-      "Cache-Control": "no-store"
-    };
-    if (!visitUrl && pageUrl) headers["Referer"] = pageUrl;
+    ppCrossRequest({
+      method: "GET",
+      url: patch.downloadUrl,
+      headers: {
+        "Accept": "*/*",
+        "Cache-Control": "no-store",
+        "If-Modified-Since": new Date().toUTCString()
+      },
+      timeout: 3000,
+      withCookies: useJar
+    });
     const res = await ppCrossRequest({
       method: "GET",
       url: patch.downloadUrl,
-      headers,
+      headers: {
+        "Accept": "*/*",
+        "Cache-Control": "no-store"
+      },
       timeout: options.timeoutMs,
-      withCookies: useJar,
-      cookie: useJar ? "" : visitCookie
+      withCookies: useJar
     });
-        const ok = res.status === 200 && res.text.indexOf("==UserScript==") >= 0;
+    const ok = res.status === 200 && res.text.indexOf("==UserScript==") >= 0;
     return { ok, status: res.status, bytes: res.text.length };
   };
 
