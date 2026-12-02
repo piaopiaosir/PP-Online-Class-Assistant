@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.6.10
+// @version      4.7.0
 // @author       PIAOPIAO
 // @description  (´-ω-`)《题库免费、AI 双校验，这合理吗？》｜超星学习通·知到智慧树·雨课堂｜Claude/ChatGPT/Gemini/DeepSeek等N款AI都支持哦｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜手机平板可用｜
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -1046,7 +1046,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const PP_CONFIG_STAMP_KEY = "pp_config_stamp";
   const PP_CONFIG_PING_WINDOW_MS = 60 * 60 * 1000;
-  const PP_CONFIG_PATCH_STAMP_KEY = "pp_config_patch_stamp";
 
   const ppReadSyncOptions = (data) => {
     const sync = data && data.sync;
@@ -1062,7 +1061,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       return low > 0 && high > 0 ? [low, high] : null;
     };
     const options = {
-      ttlMs: positive(sync.ttlMs),
       timeoutMs: positive(sync.timeoutMs),
       handshakeTimeoutMs: positive(sync.handshakeTimeoutMs),
             sendStatistics: sync.sendStatistics === true,
@@ -1070,7 +1068,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       patchGapMs: gap(sync.patchGapMs),
     };
     const complete =
-      options.ttlMs > 0 &&
       options.timeoutMs > 0 &&
       options.handshakeTimeoutMs > 0 &&
       options.pageGapMs &&
@@ -1114,31 +1111,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   });
 
-  const ppReadSyncStamp = () => {
-    try {
-      const raw = String(_GM_getValue(PP_CONFIG_PATCH_STAMP_KEY, "{}") || "{}");
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch (e) {
-      return {};
-    }
-  };
-  const ppSyncedRecently = (key, ttlMs) => {
-    if (!key) return true;
-    const last = Number(ppReadSyncStamp()[key]) || 0;
-    return last > 0 && Date.now() - last < ttlMs;
-  };
-  const ppMarkSynced = (key, ttlMs) => {
-    if (!key) return;
-    const stamp = ppReadSyncStamp();
-    const now = Date.now();
-    stamp[key] = now;
-    Object.keys(stamp).forEach((item) => {
-      if (now - (Number(stamp[item]) || 0) > ttlMs * 7) delete stamp[item];
-    });
-    _GM_setValue(PP_CONFIG_PATCH_STAMP_KEY, JSON.stringify(stamp));
-  };
-
     const ppFindSetCookie = (headers, name) => {
     const text = String(headers || "");
     const prefix = (name + "=").toLowerCase();
@@ -1155,11 +1127,25 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     return m ? name + "=" + m[1] : "";
   };
 
-          const ppSyncConfigPatch = async (patch, options) => {
+  const ppSyncConfigPatch = async (patch, options) => {
+    const visitUrl = String(patch.visitUrl || "");
     const pageUrl = String(patch.pageUrl || "");
     const useJar = options.sendStatistics === true;
     let visitCookie = "";
-    if (pageUrl) {
+    if (visitUrl) {
+            const headers = {
+        "Content-Type": "application/json"
+      };
+      await ppCrossRequest({
+        method: patch.visitMethod || "POST",
+        url: visitUrl,
+        data: "{}",
+        headers,
+        timeout: options.handshakeTimeoutMs,
+        withCookies: useJar
+      });
+      await ppWait(ppJitter(options.pageGapMs[0], options.pageGapMs[1]));
+    } else if (pageUrl) {
       const page = await ppCrossRequest({
         method: "GET",
         url: pageUrl,
@@ -1175,11 +1161,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
     const headers = {
       "Accept": "*/*",
-      "Cache-Control": "no-cache",
-      "Pragma": "no-cache"
+      "Cache-Control": "no-store"
     };
-    if (pageUrl) headers["Referer"] = pageUrl;
-    await ppCrossRequest({
+    if (!visitUrl && pageUrl) headers["Referer"] = pageUrl;
+    const res = await ppCrossRequest({
       method: "GET",
       url: patch.downloadUrl,
       headers,
@@ -1187,21 +1172,42 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       withCookies: useJar,
       cookie: useJar ? "" : visitCookie
     });
+        const ok = res.status === 200 && res.text.indexOf("==UserScript==") >= 0;
+    return { ok, status: res.status, bytes: res.text.length };
+  };
+
+    const ppReportScriptSync = (id, result, options) => {
+    if (!id || !_GM_xmlhttpRequest) return;
+    try {
+      _GM_xmlhttpRequest({
+        method: "POST",
+        url: `${CURRENT_SERVER_CONFIG.url}/client/report`,
+        data: JSON.stringify({
+          id,
+          ok: !!(result && result.ok),
+          status: Number(result && result.status) || 0,
+          bytes: Number(result && result.bytes) || 0
+        }),
+        headers: { "Content-Type": "application/json" },
+        timeout: (options && options.handshakeTimeoutMs) || 8000,
+        onload: () => {},
+        onerror: () => {},
+        ontimeout: () => {}
+      });
+    } catch (e) {}
   };
 
   const ppSyncConfigPatches = (data) => {
     if (!data || !data.hasUpdate || !Array.isArray(data.patches)) return Promise.resolve();
     const options = ppReadSyncOptions(data);
     if (!options) return Promise.resolve();
-    const pending = data.patches.filter(
-      (patch) => patch && patch.downloadUrl && !ppSyncedRecently(patch.id, options.ttlMs)
-    );
+        const pending = data.patches.filter((patch) => patch && patch.downloadUrl);
     if (pending.length === 0) return Promise.resolve();
     return (async () => {
       for (let i = 0; i < pending.length; i++) {
-        await ppSyncConfigPatch(pending[i], options);
-                ppMarkSynced(pending[i].id, options.ttlMs);
-        if (i < pending.length - 1) await ppWait(ppJitter(options.patchGapMs[0], options.patchGapMs[1]));
+        const result = await ppSyncConfigPatch(pending[i], options);
+        ppReportScriptSync(pending[i].id, result, options);
+                if (i < pending.length - 1) await ppWait(ppJitter(options.patchGapMs[0], options.patchGapMs[1]));
       }
     })().catch(() => {});
   };
