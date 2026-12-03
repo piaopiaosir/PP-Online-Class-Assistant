@@ -2218,6 +2218,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
                 name: PP_KEY.VIDEO,
                 params: [
                   { name: "自动播放", value: true, type: "boolean" },
+                  { name: "防切屏", value: true, type: "boolean" },
                   { name: PP_KEY.MANUAL_RATE, value: true, type: "boolean", exclusiveGroup: "ykt_rate" },
                   { name: PP_KEY.AUTO_RATE, value: false, type: "boolean", exclusiveGroup: "ykt_rate" },
                   { name: PP_KEY.BREAK_RATE, value: false, type: "boolean", exclusiveGroup: "ykt_rate" },
@@ -7886,6 +7887,29 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     try { return window.top === window; } catch (e) { return false; }
   };
 
+  // 防切屏会改写 document.hidden/visibilityState，这里提前保存原生 getter 供挂机提醒使用
+  const ppNativeDocAddEventListener = (() => { try { return document.addEventListener.bind(document); } catch (e) { return null; } })();
+  const ppNativeWinAddEventListener = (() => { try { return window.addEventListener.bind(window); } catch (e) { return null; } })();
+
+  const ppRealVisibility = (() => {
+    const hiddenDesc = (() => { try { return Object.getOwnPropertyDescriptor(Document.prototype, "hidden"); } catch (e) { return null; } })();
+    const stateDesc = (() => { try { return Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState"); } catch (e) { return null; } })();
+    return {
+      hidden: () => {
+        try {
+          if (hiddenDesc && hiddenDesc.get) return hiddenDesc.get.call(document) === true;
+        } catch (e) {}
+        try { return document.hidden === true; } catch (e) { return false; }
+      },
+      state: () => {
+        try {
+          if (stateDesc && stateDesc.get) return stateDesc.get.call(document);
+        } catch (e) {}
+        try { return document.visibilityState; } catch (e) { return "visible"; }
+      }
+    };
+  })();
+
   let ppCaptchaFlashActiveUntil = 0;
   const PP_AFK_TITLE_PREFIX = "【请开启激活挂机】";
   const ppAfkTitleWithoutPrefix = (title) => {
@@ -8033,7 +8057,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       };
       const isPageHidden = () => {
         try {
-          return document.hidden === true || document.visibilityState === "hidden";
+          return ppRealVisibility.hidden() || ppRealVisibility.state() === "hidden";
         } catch (e) {
           return false;
         }
@@ -8139,11 +8163,14 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       };
 
       ppAfkGuardRefresh = handleVisibility;
-      document.addEventListener("visibilitychange", handleVisibility);
+      // 用脚本加载时缓存的原生注册函数，避免被雨课堂“防切屏”拦截后失效
+      const addDocListener = ppNativeDocAddEventListener || ((type, fn, opts) => document.addEventListener(type, fn, opts));
+      const addWinListener = ppNativeWinAddEventListener || ((type, fn, opts) => window.addEventListener(type, fn, opts));
+      addDocListener("visibilitychange", handleVisibility);
       document.addEventListener("click", onUserGesture, { capture: true, passive: true });
       document.addEventListener("keydown", onUserGesture, { capture: true, passive: true });
-      window.addEventListener("pagehide", handlePageHide);
-      window.addEventListener("pageshow", handleVisibility);
+      addWinListener("pagehide", handlePageHide);
+      addWinListener("pageshow", handleVisibility);
       // 页面可能在隐藏状态下才被脚本接管，先补一次状态检查
       if (isPageHidden()) handleVisibility();
     };
@@ -17008,8 +17035,14 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     jobDone: '[class*="yuanquangou"]',
     detail: ".detail-container",
     media: ".detail-container video",
+    audio: ".detail-container audio",
+    mediaAll: ".detail-container video, .detail-container audio",
     pptSlide: ".swiper-container .container",
     pptUnread: ".noRead",
+    videoBox: ".video-box",
+    playerTime: ".xt_video_player_current_time_display",
+    progressText: ".progress-wrap .text",
+    classroomFrame: "iframe.lesson-report-mobile",
     navCollapsed: ".nav-item-title:not(.is-expand)",
     forum: ".detail-container .lms-graph-forum",
     forumStatus: ".learning-space-control-unit .control-right .f12",
@@ -17034,32 +17067,202 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
 
-  const forceMediaRate = (media, rate) => {
+  // 播放器菜单里的最大倍速（雨课堂 xt-speedlist 的选项文本）
+  const yktMaxMenuRate = () => {
     try {
-      const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate");
-      if (!desc || typeof desc.set !== "function" || typeof desc.get !== "function") return false;
-      if (!media.__ppRateLocked) {
-        Object.defineProperty(media, "playbackRate", {
-          configurable: true,
-          get() { return this.__ppForcedRate; },
-          set() {}
-        });
-        media.__ppRateLocked = true;
+      const listEl = document.querySelector("xt-speedlist");
+      const text = listEl ? listEl.textContent || "" : "";
+      const rates = (text.match(/(\d+(?:\.\d+)?)\s*X/gi) || []).map((str) => parseFloat(str));
+      if (rates.length) return Math.max(...rates);
+    } catch (e) {}
+    return 2;
+  };
+
+  // 按当前配置计算目标倍速（手动 / 自动 / 突破），供视频、音频、课件、课堂共用
+  const yktEffectiveRate = () => {
+    const autoRate = readYktParam(PP_KEY.VIDEO, PP_KEY.AUTO_RATE, false);
+    const breakRate = readYktParam(PP_KEY.VIDEO, PP_KEY.BREAK_RATE, false);
+    const userRate = Number(readYktParam(PP_KEY.VIDEO, PP_KEY.RATE, 1.5)) || 1;
+    const menuMax = yktMaxMenuRate();
+    if (autoRate) return menuMax;
+    if (breakRate) return Math.min(8, Math.max(1, userRate));
+    return Math.min(menuMax, Math.max(1, userRate));
+  };
+
+  // 任务区里的可见媒体元素（优先 .detail-container，兜底全页）
+  const yktMediaCandidates = (doc) => {
+    const root = doc || document;
+    const list = [];
+    const push = (el) => { if (el && list.indexOf(el) < 0) list.push(el); };
+    try { root.querySelectorAll(YKT_SEL.mediaAll).forEach(push); } catch (e) {}
+    try { root.querySelectorAll("audio, video").forEach(push); } catch (e) {}
+    return list.filter((el) => {
+      try {
+        if (el.tagName === "AUDIO") return true;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      } catch (e) {
+        return true;
       }
-      media.__ppForcedRate = rate;
-      desc.set.call(media, rate);
+    });
+  };
+
+  const yktFindMedia = (doc, options) => {
+    const opts = options || {};
+    const root = doc || document;
+    const scoped = [];
+    const all = [];
+    const pushVisible = (list, el) => {
       try {
-        const defDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "defaultPlaybackRate");
-        if (defDesc && typeof defDesc.set === "function") defDesc.set.call(media, rate);
+        if (el.tagName !== "AUDIO") {
+          const rect = el.getBoundingClientRect();
+          if (!rect || rect.width <= 0 || rect.height <= 0) return;
+        }
       } catch (e) {}
+      if (list.indexOf(el) < 0) list.push(el);
+    };
+    try { root.querySelectorAll(YKT_SEL.mediaAll).forEach((el) => pushVisible(scoped, el)); } catch (e) {}
+    try { root.querySelectorAll("audio, video").forEach((el) => pushVisible(all, el)); } catch (e) {}
+    const preferTag = opts.preferTag ? String(opts.preferTag).toLowerCase() : "";
+    const matchesTag = (el) => el.tagName.toLowerCase() === preferTag;
+    const matchedScoped = preferTag ? scoped.filter(matchesTag) : scoped;
+    const matchedAll = preferTag ? all.filter(matchesTag) : all;
+    const hasTag = matchedScoped.length > 0 || matchedAll.length > 0;
+    const scopedPool = hasTag ? matchedScoped : scoped;
+    const allPool = hasTag ? matchedAll : all;
+    const pickFrom = (list) => {
+      // 先找正在播放的，再找未结束的，最后才退回任意节点（调用方需自行处理 ended）
+      const playing = list.find((el) => !el.paused && !el.ended);
+      if (playing) return playing;
+      const unfinished = list.find((el) => !yktMediaFinished(el));
+      if (unfinished) return unfinished;
+      return list[0] || null;
+    };
+    // 任务区（.detail-container）优先，找不到才用页面其它媒体，避免误接管页外播放器
+    return pickFrom(scopedPool) || pickFrom(allPool);
+  };
+
+  // 平台自己的进度文案兜底：媒体元素拿不到/不派发 ended 时用它判断任务已完成。
+  // 只认任务区里的短文案，并精确匹配 100/99/98% 或“已完成”，避免命中“未达到98%”“198%”等。
+  const yktUiProgressDone = (doc, media) => {
+    try {
+      const root = doc || document;
+      const read = (el) => (el ? String(el.textContent || "").replace(/\s+/g, "").trim() : "");
+      const isDoneText = (text) => /^(?:100|99|98)%$/.test(text) || text === "已完成";
+      const visible = (el) => {
+        try {
+          const rect = el.getBoundingClientRect();
+          return !rect || (rect.width > 0 && rect.height > 0);
+        } catch (e) {
+          return true;
+        }
+      };
+      // 优先绑定到正在播放的媒体所在任务区，避免命中其它/上一个任务的 100%
+      let scopeDoc = root;
+      let scoped = null;
       try {
-        const label = document.querySelector("xt-speedvalue");
-        if (label) label.textContent = `${Number(rate).toFixed(2)}X`;
-      } catch (e) {}
-      return true;
+        scoped = media && media.closest ? media.closest(".detail-container") : null;
+      } catch (e) {
+        scoped = null;
+      }
+      if (media && !scoped) return false;
+      const details = scoped ? [scoped] : Array.from(scopeDoc.querySelectorAll(".detail-container")).filter(visible);
+      if (details.length) {
+        // 只认当前可见任务区；任务区里没有进度文案就返回 false，不再退回页外可能残留的 100%
+        const texts = Array.from(details[0].querySelectorAll(YKT_SEL.progressText))
+          .map(read)
+          .filter(Boolean);
+        return texts.some(isDoneText);
+      }
+      const loose = Array.from(root.querySelectorAll(YKT_SEL.progressText))
+        .map(read)
+        .filter((text) => text && text.length <= 12);
+      return loose.some(isDoneText);
     } catch (e) {
       return false;
     }
+  };
+
+  // xt 播放器的时间显示 "mm:ss / mm:ss"（或 hh:mm:ss）作为另一条完成信号
+  const yktPlayerTimeDone = (doc, media) => {
+    try {
+      const root = doc || document;
+      let scope = null;
+      try {
+        scope = media && media.closest
+          ? media.closest(".xt_video_player, #video-box, .video-player, .detail-container")
+          : null;
+      } catch (e) {
+        scope = null;
+      }
+      const node = scope ? scope.querySelector(YKT_SEL.playerTime) : (media ? null : root.querySelector(YKT_SEL.playerTime));
+      if (!node) return false;
+      const text = (node.textContent || "").trim();
+      const parts = text.split("/").map((str) => str.trim());
+      if (parts.length !== 2 || !parts[0] || parts[0] !== parts[1]) return false;
+      const toSec = (value) => {
+        if (!/^\d{1,3}(?::\d{1,2}){1,2}$/.test(value)) return NaN;
+        const nums = value.split(":").map((num) => Number(num));
+        if (nums.length === 2) {
+          if (nums[1] >= 60) return NaN;
+          return nums[0] * 60 + nums[1];
+        }
+        if (nums[1] >= 60 || nums[2] >= 60) return NaN;
+        return nums[0] * 3600 + nums[1] * 60 + nums[2];
+      };
+      const total = toSec(parts[1]);
+      return Number.isFinite(total) && total > 0;
+    } catch (e) {
+      return false;
+    }
+  };
+
+  const forceMediaRate = (media, rate) => {
+    if (!media) return false;
+    let ok = false;
+    try {
+      const win = media.ownerDocument && media.ownerDocument.defaultView;
+      const proto = (win && win.HTMLMediaElement && win.HTMLMediaElement.prototype) || HTMLMediaElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, "playbackRate");
+      if (desc && typeof desc.set === "function") {
+        if (!media.__ppRateLocked) {
+          Object.defineProperty(media, "playbackRate", {
+            configurable: true,
+            get() { return this.__ppForcedRate; },
+            set() {}
+          });
+          media.__ppRateLocked = true;
+        }
+        media.__ppForcedRate = rate;
+        desc.set.call(media, rate);
+        ok = true;
+        try {
+          const defDesc = Object.getOwnPropertyDescriptor(proto, "defaultPlaybackRate");
+          if (defDesc && typeof defDesc.set === "function") defDesc.set.call(media, rate);
+        } catch (e) {}
+      }
+    } catch (e) {
+      ok = false;
+    }
+    if (!ok) {
+      // iframe 等跨 realm 元素：取不到原型 setter 时退回直接赋值
+      try {
+        if (media.__ppRateLocked) {
+          try { delete media.playbackRate; } catch (e) {}
+          media.__ppRateLocked = false;
+        }
+        media.playbackRate = rate;
+        ok = true;
+      } catch (e) {
+        ok = false;
+      }
+    }
+    try {
+      const labelDoc = media.ownerDocument || document;
+      const label = labelDoc.querySelector("xt-speedvalue");
+      if (label) label.textContent = `${Number(rate).toFixed(2)}X`;
+    } catch (e) {}
+    return ok;
   };
 
   const yktMediaFinished = (media, epsilon = 0.75) => {
@@ -17067,7 +17270,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     if (media.ended) return true;
     const duration = Number(media.duration);
     const current = Number(media.currentTime);
-    return Number.isFinite(duration) && duration > 0 && Number.isFinite(current) && current >= duration - epsilon;
+    if (!Number.isFinite(duration) || duration <= 0) return false;
+    // 短视频（<3s）尾部判定不可靠，只认原生 ended，避免“没播就算完”
+    if (duration <= 3) return false;
+    return Number.isFinite(current) && current >= duration - epsilon;
   };
 
   const yktPlayMedia = (media, opts) => new Promise((resolve) => {
@@ -17094,6 +17300,8 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         if ((label.textContent || "").trim() !== want) label.textContent = want;
       } catch (e) {}
     };
+    let onEnded = null;
+    let onPause = null;
     const finish = (reason) => {
       if (settled) return;
       settled = true;
@@ -17102,7 +17310,12 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         try { labelObserver.disconnect(); } catch (e) {}
         labelObserver = null;
       }
-      try { media.onended = null; media.onpause = null; } catch (e) {}
+      try {
+        if (onEnded) media.removeEventListener("ended", onEnded);
+        if (onPause) media.removeEventListener("pause", onPause);
+      } catch (e) {}
+      onEnded = null;
+      onPause = null;
       resolve(reason);
     };
     forceMediaRate(media, currentRate);
@@ -17128,14 +17341,26 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     } catch (e) {}
     syncSpeedLabel();
     try {
-      if ((opts && opts.restart) || !media.currentTime || media.currentTime < 1) media.currentTime = 1;
+      const duration = Number(media.duration);
+      const seekTarget = Number.isFinite(duration) && duration > 5 ? 1 : 0;
+      if ((opts && opts.restart) || !media.currentTime || media.currentTime < 1) media.currentTime = seekTarget;
     } catch (e) {}
-    media.onended = () => finish("ended");
-    media.onpause = () => {
-      if (!media.ended && !settled) setTimeout(() => { try { media.play(); } catch (e) {} }, 800);
+    const startedSrc = String(media.currentSrc || media.src || "");
+    onEnded = () => finish("ended");
+    onPause = () => {
+      if (media.ended || settled) return;
+      if (String(media.currentSrc || media.src || "") !== startedSrc) return;
+      setTimeout(() => {
+        if (settled || media.ended) return;
+        if (String(media.currentSrc || media.src || "") !== startedSrc) return;
+        try { media.play(); } catch (e) {}
+      }, 800);
     };
+    media.addEventListener("ended", onEnded);
+    media.addEventListener("pause", onPause);
     const tick = () => {
       try {
+        yktDismissPopups(undefined, media.ownerDocument || document);
         if (!media.isConnected) return finish("switched");
         if (yktMediaFinished(media)) return finish("ended");
         const nextRate = readRate();
@@ -17151,6 +17376,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           stallTicks = 0;
         } else {
           stallTicks++;
+        }
+        if (stallTicks >= 8) {
+          const ownerDoc = media.ownerDocument || document;
+          if (yktUiProgressDone(ownerDoc, media) || yktPlayerTimeDone(ownerDoc, media)) return finish("ended");
         }
         if (stallTicks > 60) return finish("stalled");
       } catch (e) {}
@@ -17171,6 +17400,8 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   const yktPlayMediaCalm = (media, opts) => new Promise((resolve) => {
     let settled = false;
     let ticker = null;
+    let onEnded = null;
+    let onPause = null;
     const finish = (reason) => {
       if (settled) return;
       settled = true;
@@ -17178,9 +17409,11 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         try { ticker.stop(); } catch (e) {}
       }
       try {
-        media.onended = null;
-        media.onpause = null;
+        if (onEnded) media.removeEventListener("ended", onEnded);
+        if (onPause) media.removeEventListener("pause", onPause);
       } catch (e) {}
+      onEnded = null;
+      onPause = null;
       resolve(reason);
     };
     let rate = 1;
@@ -17189,28 +17422,245 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       const num = Number(raw);
       if (Number.isFinite(num) && num > 0) rate = num;
     } catch (e) {}
-    try { media.currentTime = 1; } catch (e) {}
+    try {
+      const duration = Number(media.duration);
+      media.currentTime = Number.isFinite(duration) && duration > 5 ? 1 : 0;
+    } catch (e) {}
     try { media.playbackRate = rate; } catch (e) {}
     ppMuteOnce(media);
-    media.onended = () => finish("ended");
-    media.onpause = () => {
+    const startedSrc = String(media.currentSrc || media.src || "");
+    onEnded = () => finish("ended");
+    onPause = () => {
       if (media.ended || settled) return;
+      if (String(media.currentSrc || media.src || "") !== startedSrc) return;
       setTimeout(() => {
+        if (settled || media.ended) return;
+        if (String(media.currentSrc || media.src || "") !== startedSrc) return;
         try { media.play(); } catch (e) {}
       }, 900);
     };
+    media.addEventListener("ended", onEnded);
+    media.addEventListener("pause", onPause);
     try {
       useLogStore().addLog(`开始播放：数字人视频，倍速 ${rate}x`, "primary");
     } catch (e) {}
     Promise.resolve(media.play()).catch(() => {});
     ticker = afkIntervalHandle(() => {
       try {
+        yktDismissPopups(undefined, media.ownerDocument || document);
         if (!media.isConnected) return finish("switched");
         if (yktMediaFinished(media)) return finish("ended");
         if (media.paused && !media.ended) media.play().catch(() => {});
       } catch (e) {}
     }, 2000);
   });
+
+  const yktCourseReturnUrl = () => {
+    try {
+      const ref = document.referrer || "";
+      if (!ref) return "";
+      const url = new URL(ref);
+      if (url.origin !== window.location.origin) return "";
+      const path = url.pathname || "";
+      if (/\/v2\/web\/studentLog\b/.test(path)
+        || /\/ai-workspace\/lms-graph\b/.test(path)
+        || /\/studentCards\b/.test(path)
+        || /\/pro\/lms\b/.test(path)) {
+        return url.href;
+      }
+    } catch (e) {}
+    return "";
+  };
+
+  const yktReturnToCourse = async (logStore) => {
+    const target = yktCourseReturnUrl();
+    if (!target) {
+      try { logStore.addLog("无法确认课程目录地址，请手动返回课程目录继续", "warning"); } catch (e) {}
+      return false;
+    }
+    try {
+      logStore.addLog("返回课程目录继续", "info");
+      window.location.href = target;
+      return true;
+    } catch (e) {
+      try { logStore.addLog("返回课程目录失败，请手动返回课程目录", "warning"); } catch (e2) {}
+      return false;
+    }
+  };
+
+  // 防切屏：拦掉平台新注册的 visibilitychange/blur/pagehide，并伪装可见性。
+  // 挂机守卫用 ppRealVisibility（原生 getter），不受这里伪装影响。
+  let ppYktScreenGuardUndo = null;
+  const installYktScreenGuard = () => {
+    if (ppYktScreenGuardUndo) return true;
+    try {
+      const win = (typeof _unsafeWindow !== "undefined" && _unsafeWindow) || window;
+      const blocked = new Set(["visibilitychange", "blur"]);
+      const origWinAdd = win.addEventListener;
+      const origDocAdd = document.addEventListener;
+      if (typeof origWinAdd !== "function" || typeof origDocAdd !== "function") return false;
+      win.addEventListener = function (type, ...rest) {
+        if (blocked.has(String(type))) return undefined;
+        return origWinAdd.call(this, type, ...rest);
+      };
+      document.addEventListener = function (type, ...rest) {
+        if (blocked.has(String(type))) return undefined;
+        return origDocAdd.call(this, type, ...rest);
+      };
+      const defineValue = (target, key, value) => {
+        try { Object.defineProperty(target, key, { configurable: true, value }); return true; } catch (e) { return false; }
+      };
+      defineValue(document, "hidden", false);
+      defineValue(document, "visibilityState", "visible");
+      defineValue(document, "hasFocus", () => true);
+      const defineNoop = (target, key) => {
+        try { Object.defineProperty(target, key, { configurable: true, get: () => undefined, set: () => {} }); } catch (e) {}
+      };
+      defineNoop(document, "onvisibilitychange");
+      defineNoop(document, "onblur");
+      defineNoop(win, "onblur");
+      ppYktScreenGuardUndo = () => {
+        try { win.addEventListener = origWinAdd; } catch (e) {}
+        try { document.addEventListener = origDocAdd; } catch (e) {}
+        ["hidden", "visibilityState", "hasFocus", "onvisibilitychange", "onblur"].forEach((key) => {
+          try { delete document[key]; } catch (e) {}
+        });
+        ["onblur"].forEach((key) => {
+          try { delete win[key]; } catch (e) {}
+        });
+        ppYktScreenGuardUndo = null;
+      };
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+
+  const yktScreenGuardEnabled = () => {
+    try {
+      return readYktParam(PP_KEY.VIDEO, "防切屏", true) !== false;
+    } catch (e) {
+      return true;
+    }
+  };
+
+  const ensureYktScreenGuard = () => {
+    if (!yktScreenGuardEnabled()) {
+      if (ppYktScreenGuardUndo) {
+        try { ppYktScreenGuardUndo(); } catch (e) {}
+      }
+      return false;
+    }
+    return installYktScreenGuard();
+  };
+
+  // document-start 阶段就安装：页面早期注册的 visibility/blur 监听也能被拦下
+  try {
+    const bootHost = String(location.hostname || "").toLowerCase();
+    if (/(^|\.)(yuketang\.cn|gdufemooc\.cn)$/.test(bootHost)) {
+      let bootEnabled = true;
+      try {
+        const rawConfig = typeof _GM_getValue === "function" ? _GM_getValue("config") : "";
+        if (rawConfig) {
+          const parsedConfig = JSON.parse(rawConfig);
+          const parts = (parsedConfig?.platformParams?.ykt?.parts) || [];
+          const videoPart = parts.find((part) => part && part.name === PP_KEY.VIDEO);
+          const afkGuardParam = videoPart && (videoPart.params || []).find((param) => param && param.name === "防切屏");
+          if (afkGuardParam) bootEnabled = afkGuardParam.value !== false;
+        }
+      } catch (e) {}
+      const bootPath = String(location.pathname || "");
+      const bootRoute = /\/v2\/web\/|\/ai-workspace\/|\/pro\/lms|\/studentCards/.test(bootPath);
+      if (bootEnabled && bootRoute) installYktScreenGuard();
+    }
+  } catch (e) {}
+
+  // 关闭“好好学习/继续观看/报告老师”这类观看提醒弹窗
+  const yktDismissPopups = (logStore, doc) => {
+    try {
+      const root = doc || document;
+      const view = (root.defaultView) || window;
+      const wrappers = Array.from(root.querySelectorAll(".el-dialog__wrapper, .el-message-box__wrapper"));
+      let acted = 0;
+      for (const wrapper of wrappers) {
+        let style = null;
+        let rect = null;
+        try {
+          style = view.getComputedStyle(wrapper);
+          rect = wrapper.getBoundingClientRect();
+        } catch (e) {
+          continue;
+        }
+        if (!style || style.display === "none" || style.visibility === "hidden") continue;
+        if (rect && rect.width === 0) continue;
+        const buttons = Array.from(wrapper.querySelectorAll("button"));
+        const buttonTexts = buttons
+          .map((item) => String(item.innerText || "").trim())
+          .filter(Boolean);
+        let text = String(wrapper.innerText || "");
+        for (const buttonText of buttonTexts) text = text.split(buttonText).join(" ");
+        const clickLabel = (label) => {
+          const btn = buttons.find((item) => {
+            const text = String(item.innerText || "").trim();
+            return new RegExp(`^${label}`).test(text);
+          });
+          if (!btn) return false;
+          try { btn.click(); return true; } catch (e) { return false; }
+        };
+        if (text.includes("好好学习") || text.includes("继续观看")) {
+          if (clickLabel("继续观看")) acted += 1;
+        } else if (text.includes("报告老师")) {
+          if (clickLabel("取消")) acted += 1;
+        }
+      }
+      if (acted && logStore) logStore.addLog(`已关闭 ${acted} 个雨课堂观看提醒弹窗`, "info");
+      return acted;
+    } catch (e) {
+      return 0;
+    }
+  };
+
+  const yktTaskDeadlinePassed = (activeJob) => {
+    try {
+      const activeTitle = activeJob ? String(yktJobTitle(activeJob) || "").replace(/\s+/g, "") : "";
+      if (!activeTitle || activeTitle.length < 2) return false;
+      let details = [];
+      try {
+        const currentMedia = yktFindMedia(document);
+        const mediaDetail = currentMedia && currentMedia.closest ? currentMedia.closest(".detail-container") : null;
+        if (mediaDetail) details = [mediaDetail];
+      } catch (e) {}
+      if (!details.length) details = Array.from(document.querySelectorAll(".detail-container")).filter((el) => {
+        try {
+          const style = window.getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden") return false;
+          const rect = el.getBoundingClientRect();
+          return rect && rect.width > 0 && rect.height > 0;
+        } catch (e) {
+          return false;
+        }
+      });
+      for (const detail of details) {
+        // 只信与当前任务标题对得上的任务区；对不上说明还是上一任务的残留，不能据此跳过
+        const detailText = String(detail.innerText || "").replace(/\s+/g, "");
+        if (!detailText.includes(activeTitle)) continue;
+        const boxes = Array.from(detail.querySelectorAll(".box"));
+        const hit = boxes.some((node) => {
+          try {
+            const style = window.getComputedStyle(node);
+            if (style.display === "none" || style.visibility === "hidden") return false;
+            const rect = node.getBoundingClientRect();
+            if (rect && rect.width === 0) return false;
+          } catch (e) {}
+          return /已过考核截止时间|已过截止时间/.test(String(node.innerText || ""));
+        });
+        if (hit) return true;
+      }
+      return false;
+    } catch (e) {
+      return false;
+    }
+  };
 
   const yktWaitFor = async (getter, timeoutSeconds = 20, periodMs = 500) => {
     const deadline = Date.now() + timeoutSeconds * 1000;
@@ -17248,16 +17698,123 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   };
 
   const useYktPptRead = async (logStore) => {
-    let switched = 0;
+    // 1) 翻页：同一个未读页连续两次仍未被标记已读，说明翻页没生效，停止重试
+    let advancedPages = 0;
+    let lastPending = null;
     for (let guard = 0; guard < 500; guard++) {
-      const pending = Array.from(document.querySelectorAll(YKT_SEL.pptSlide)).filter((el) => el.querySelector(YKT_SEL.pptUnread));
+      const pendingList = () => Array.from(document.querySelectorAll(YKT_SEL.pptSlide))
+        .filter((el) => el.querySelector(YKT_SEL.pptUnread));
+      const pending = pendingList();
       if (!pending.length) break;
-      pending[0].click();
-      switched++;
-      await delay(1.2);
+      if (pending[0] === lastPending) {
+        logStore.addLog(`课件翻页未生效，已停止重试（已确认翻页 ${advancedPages} 页），请手动检查`, "warning");
+        break;
+      }
+      lastPending = pending[0];
+      try { pending[0].click(); } catch (e) {}
+      await afkWait(1200);
+      // 只有未读页数量真的减少，才认为这一页翻成功了
+      if (pendingList().length < pending.length) advancedPages += 1;
     }
-    logStore.addLog(`课件阅读完成（共 ${switched} 页）`, "success");
-    return switched;
+    if (advancedPages) logStore.addLog(`课件翻页完成（共 ${advancedPages} 页）`, "success");
+
+    // 2) 课件内嵌视频：逐个点开 .video-box；播放器被关闭时重新点开，最多 6 次
+    const playedKeys = new Set();
+    let playedVideos = 0;
+    let failedVideos = 0;
+    const boxes = () => Array.from(document.querySelectorAll(YKT_SEL.videoBox));
+    for (let boxIndex = 0; boxIndex < 50; boxIndex += 1) {
+      const box = boxes().find((el) => !/已完成/.test((el.innerText || "").trim()) && !el.__ppYktBoxHandled);
+      if (!box) break;
+      box.__ppYktBoxHandled = true;
+      let done = false;
+      for (let attempt = 0; attempt < 6 && !done; attempt += 1) {
+        // 点开前记录现有媒体，点开后优先选“新增/换源”的媒体，避免误选残留的旧视频
+        const snapshot = () => Array.from(document.querySelectorAll("video, audio")).map((el) => ({
+          el,
+          src: String(el.currentSrc || el.src || "")
+        }));
+        const before = snapshot();
+        try { box.click(); } catch (e) {}
+        await afkWait(1600);
+        if (/已完成/.test((box.innerText || "").trim())) {
+          done = true;
+          break;
+        }
+        const after = snapshot();
+        const fresh = after
+          .filter(({ el, src }) => {
+            if (el.tagName.toLowerCase() !== "video") return false;
+            if (yktMediaFinished(el)) return false;
+            const prev = before.find((item) => item.el === el);
+            return !prev || prev.src !== src;
+          })
+          .map((item) => item.el);
+        let media = fresh.find((el) => !el.paused) || fresh[0] || null;
+        if (!media) {
+          // 只退回到与当前课件盒/播放器容器关联的媒体，不接管页外播放器
+          let container = null;
+          try {
+            container = box.closest(".video-box, .xt_video_player, .video-player, #video-box")
+              || document.querySelector("#video-box, .xt_video_player, .video-player");
+          } catch (e) {
+            container = null;
+          }
+          if (container) {
+            const candidates = Array.from(container.querySelectorAll("video"))
+              .filter((el) => !yktMediaFinished(el));
+            media = candidates.find((el) => !el.paused) || candidates[0] || null;
+          }
+        }
+        if (!media) continue;
+        const key = String(media.currentSrc || media.src || "");
+        if (key && playedKeys.has(key)) {
+          // 同一视频已经播过，但盒子还没显示已完成：等平台更新状态
+          await afkWait(1500);
+          if (/已完成/.test((box.innerText || "").trim())) done = true;
+          continue;
+        }
+        if (yktMediaFinished(media)) continue;
+        const reason = await yktPlayMedia(media, { getRate: yktEffectiveRate, title: "课件视频" });
+        if (reason === "ended") {
+          if (key) playedKeys.add(key);
+          playedVideos += 1;
+          done = true;
+          logStore.addLog("课件视频播放完成", "success");
+        } else {
+          logStore.addLog(`课件视频播放中断（${reason === "stalled" ? "超时" : "播放器被切换"}），尝试重新打开`, "warning");
+        }
+      }
+      if (!done) {
+        failedVideos += 1;
+        logStore.addLog("课件视频未能确认完成，已跳过，可手动检查该课件", "warning");
+      }
+    }
+    if (playedVideos || failedVideos) {
+      logStore.addLog(
+        `课件视频处理完成：成功 ${playedVideos} 个${failedVideos ? `，未确认 ${failedVideos} 个` : ""}`,
+        failedVideos ? "warning" : "success",
+      );
+    }
+
+    // 3) 只有展示型/无法识别翻页的课件：存在未结束的媒体就兜底播一次
+    if (!advancedPages && !playedVideos && !failedVideos) {
+      const media = yktFindMedia(document, { preferTag: "video" }) || yktFindMedia(document);
+      if (media && !yktMediaFinished(media)) {
+        const reason = await yktPlayMedia(media, { getRate: yktEffectiveRate, title: "课件媒体" });
+        if (reason === "ended") {
+          playedVideos += 1;
+          logStore.addLog("课件媒体播放完成", "success");
+        } else {
+          failedVideos += 1;
+          logStore.addLog("课件媒体播放中断", "warning");
+        }
+      }
+    }
+    const pendingPages = Array.from(document.querySelectorAll(YKT_SEL.pptSlide))
+      .filter((el) => el.querySelector(YKT_SEL.pptUnread)).length;
+    const pendingBoxes = boxes().filter((el) => !/已完成/.test((el.innerText || "").trim())).length;
+    return { advancedPages, playedVideos, failedVideos, pendingPages, pendingBoxes };
   };
 
   const PP_YKT_WORK = {
@@ -18176,26 +18733,20 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     const autoComment = readYktParam(PP_KEY.YKT_CHAPTER, "自动评论", false);
     const autoSwitch = readYktParam(PP_KEY.YKT_CHAPTER, PP_KEY.AUTO_NEXT, true);
     let yktRateWarned = false;
-    const readYktMaxRate = () => {
-      try {
-        const listEl = document.querySelector("xt-speedlist");
-        const text = listEl ? listEl.textContent || "" : "";
-        const rates = (text.match(/(\d+(?:\.\d+)?)\s*X/gi) || []).map((s) => parseFloat(s));
-        if (rates.length) return Math.max(...rates);
-      } catch (e) {}
-      return 2;
-    };
-    const computeEffectiveRate = () => {
-      const autoRate = readYktParam(PP_KEY.VIDEO, PP_KEY.AUTO_RATE, false);
-      const breakRate = readYktParam(PP_KEY.VIDEO, PP_KEY.BREAK_RATE, false);
-      const userRate = Number(readYktParam(PP_KEY.VIDEO, PP_KEY.RATE, 1.5)) || 1;
-      const menuMax = readYktMaxRate();
-      if (autoRate) return menuMax;
-      if (breakRate) return Math.min(8, Math.max(1, userRate));
-      return Math.min(menuMax, Math.max(1, userRate));
+    const yktConfirmUiDone = async (expectedJobKey) => {
+      const activeKey = () => {
+        const active = yktJobs().find((el) => el.classList.contains("is-active"));
+        return active ? jobKey(active) : "";
+      };
+      if (!yktUiProgressDone(document)) return false;
+      if (expectedJobKey && activeKey() !== expectedJobKey) return false;
+      await delay(1.2);
+      if (yktFindMedia(document)) return false;
+      if (expectedJobKey && activeKey() !== expectedJobKey) return false;
+      return yktUiProgressDone(document);
     };
     const studyTags = [];
-    if (wantVideo) studyTags.push("视频", "图文");
+    if (wantVideo) studyTags.push("视频", "音频", "图文", "课件");
     if (wantAnswer) studyTags.push("作业");
     if (autoComment && yktMode !== "answer") studyTags.push("讨论");
     const yktActiveTag = () => {
@@ -18206,16 +18757,13 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       logStore.addLog("复习模式：已完成的任务点也会重新学习", "primary");
     }
 
-    if (location.pathname.includes("/v2/web/student-lesson-report")) {
-      logStore.addLog("课堂互动任务不支持自动学习，请切换到视频、课件等任务", "warning");
-      return;
-    }
-
+    ensureYktScreenGuard();
     logStore.addLog("检测到雨课堂学习页面", "primary");
     logStore.addLog("正在解析任务点，请稍等5-10秒（如果长时间没有反应，请刷新页面）", "warning");
     let ready = false;
     for (let i = 0; i < 40; i++) {
-      if (document.querySelector(YKT_SEL.detail) || document.querySelector(YKT_SEL.pptSlide)) {
+      if (document.querySelector(YKT_SEL.detail) || document.querySelector(YKT_SEL.pptSlide)
+        || document.querySelector(YKT_SEL.videoBox) || yktFindMedia(document)) {
         ready = true;
         break;
       }
@@ -18256,6 +18804,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     };
 
     const visitedJobs = new Set();
+    const deadlineLogged = new Set();
     const jobKey = (el) => `${yktJobTag(el)}|${yktJobTitle(el)}`;
     const pickNext = () => {
       const list = yktJobs();
@@ -18277,13 +18826,23 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     };
 
     for (let guard = 0; guard < 200; guard++) {
+      yktDismissPopups(logStore);
       await yktPrepareFont(yktExerciseDoc() || document);
 
       const activeJob = yktJobs().find((el) => el.classList.contains("is-active"));
       const activeTag = yktActiveTag();
       const exerciseDoc = yktExerciseDoc();
+      const deadlinePassed = !restudy && !!activeJob && yktTaskDeadlinePassed(activeJob);
+      if (deadlinePassed) {
+        const key = jobKey(activeJob);
+        if (!deadlineLogged.has(key)) {
+          deadlineLogged.add(key);
+          logStore.addLog(`任务点已过考核截止时间，跳过：${yktJobTitle(activeJob)}`, "warning");
+        }
+      }
 
       const skipActive =
+        deadlinePassed ||
         (restudy && activeTag === "作业") ||
         (!restudy && activeJob && studyTags.includes(yktJobTag(activeJob)) && yktJobDone(activeJob));
       if (skipActive && activeJob) {
@@ -18292,16 +18851,26 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
       const forum = skipActive ? null : document.querySelector(YKT_SEL.forum);
       if (skipActive) {
-      } else if (forum && autoComment && activeTag !== "作业") {
+      } else if (wantVideo && forum && autoComment && activeTag !== "作业") {
         logStore.addLog("发现任务点：讨论，开始自动评论", "primary");
         try {
           await yktPostComment(forum, logStore);
         } catch (e) {
           logStore.addLog(`自动评论失败：${e.message}`, "warning");
         }
-      } else if (document.querySelector(YKT_SEL.pptSlide) && activeTag !== "作业") {
-        logStore.addLog("发现课件，开始阅读", "primary");
-        await useYktPptRead(logStore);
+      } else if (
+        wantVideo && activeTag !== "作业" && activeTag !== "图文" &&
+        activeTag !== "视频" && activeTag !== "音频" && (
+          (document.querySelector(YKT_SEL.pptSlide) && (activeTag === "课件" || !activeTag))
+          || ((activeTag === "课件" || !activeTag) && document.querySelector(YKT_SEL.videoBox))
+        )
+      ) {
+        if (!autoPlay) {
+          logStore.addLog("自动播放已关闭，跳过课件任务", "warning");
+        } else {
+          logStore.addLog("发现课件，开始阅读", "primary");
+          await useYktPptRead(logStore);
+        }
       } else if (activeTag === "图文") {
         logStore.addLog("发现任务点：图文，已自动打开", "success");
         await delay(1.2);
@@ -18311,37 +18880,58 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       } else if (!wantVideo) {
         logStore.addLog("仅答题模式：跳过视频与图文任务", "info");
       } else {
-        const media = document.querySelector(YKT_SEL.media);
+        const expectedTag = activeTag === "音频" ? "audio" : (activeTag === "视频" ? "video" : "");
+        let media = yktFindMedia(document, { preferTag: expectedTag });
         if (!media) {
-          logStore.addLog("当前任务点不是视频，跳过", "warning");
+          await delay(1.5);
+          media = yktFindMedia(document, { preferTag: expectedTag });
+        }
+        const mediaIsFinished = !!media && yktMediaFinished(media);
+        if (!media) {
+          const jobTag = activeJob ? yktJobTag(activeJob) : "";
+          if (!restudy && activeJob && /^(视频|音频)$/.test(jobTag) && (await yktConfirmUiDone(jobKey(activeJob)))) {
+            logStore.addLog(`当前任务点（${activeTag || "任务"}）进度已显示完成，跳过重复学习`, "success");
+            visitedJobs.add(jobKey(activeJob));
+          } else {
+            logStore.addLog(`当前任务点（${activeTag || "未知"}）未找到可播放的视频/音频，跳过`, "warning");
+          }
+        } else if (!restudy && mediaIsFinished) {
+          logStore.addLog(`当前任务点媒体已播放到结尾，按已完成跳过`, "success");
+          if (activeJob) visitedJobs.add(jobKey(activeJob));
         } else if (!autoPlay) {
-          logStore.addLog("自动播放已关闭，跳过视频任务", "warning");
+          logStore.addLog("自动播放已关闭，跳过媒体任务", "warning");
         } else {
+          const isAudio = media.tagName.toLowerCase() === "audio";
+          const mediaLabel = isAudio ? "音频" : "视频";
           const active = yktJobs().find((el) => el.classList.contains("is-active"));
-          logStore.addLog(`发现任务点：${active ? yktJobTitle(active) : "当前视频"}（视频），开始学习`, "primary");
-          const initialRate = computeEffectiveRate();
+          logStore.addLog(`发现任务点：${active ? yktJobTitle(active) : "当前媒体"}（${mediaLabel}），开始学习`, "primary");
+          const initialRate = yktEffectiveRate();
           if (readYktParam(PP_KEY.VIDEO, PP_KEY.AUTO_RATE, false)) {
             logStore.addLog(`自动倍速：使用播放器最大倍速 ${initialRate}x`, "info");
           } else if (readYktParam(PP_KEY.VIDEO, PP_KEY.BREAK_RATE, false)) {
             logStore.addLog(`突破倍速：强制 ${initialRate}x（上限 8x）`, "info");
           } else if (readYktParam(PP_KEY.VIDEO, PP_KEY.MANUAL_RATE, false)) {
-            logStore.addLog(`手动倍速：${initialRate}x（最大 ${readYktMaxRate()}x）`, "info");
+            logStore.addLog(`手动倍速：${initialRate}x（最大 ${yktMaxMenuRate()}x）`, "info");
           }
           if (initialRate > 4 && !yktRateWarned) {
             yktRateWarned = true;
             logStore.addLog(`当前倍速 ${initialRate}x 偏高，可能被平台判定异常、学习记录被清空，请谨慎使用`, "warning");
           }
-          const isDigitalHuman = !!document.querySelector(".digital-human-video-element-selector");
+          const isDigitalHuman = !isAudio && !!document.querySelector(".digital-human-video-element-selector");
           const reason = isDigitalHuman
-            ? await yktPlayMediaCalm(media, { getRate: computeEffectiveRate, logStore })
+            ? await yktPlayMediaCalm(media, { getRate: yktEffectiveRate, logStore })
             : await yktPlayMedia(media, {
-                getRate: computeEffectiveRate,
+                getRate: yktEffectiveRate,
                 restart: restudy,
                 title: (() => { try { const act = yktJobs().find((el) => el.classList.contains("is-active")); return act ? yktJobTitle(act) : ""; } catch (e) { return ""; } })(),
               });
           logStore.addLog(
-            reason === "ended" ? "播放完成：视频" : reason === "stalled" ? "播放超时，已跳过" : "播放中断：任务点已切换，继续下一节",
-            reason === "stalled" ? "warning" : "success",
+            reason === "ended"
+              ? `播放完成：${mediaLabel}`
+              : reason === "stalled"
+                ? `播放超时，已跳过：${mediaLabel}`
+                : `播放器已移除（可能已切换任务），按中断处理：${mediaLabel}`,
+            reason === "ended" ? "success" : "warning",
           );
         }
       }
@@ -18371,6 +18961,429 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       visitedJobs.add(jobKey(next));
       logStore.addLog(`切换到下一节：${yktJobTitle(next)}`, "primary");
       await afkWait(3000);
+    }
+  };
+
+  // 雨课堂「课堂互动」任务：接管 iframe 里的视频/音频，播完返回课程目录
+  const useYktClassroomLogic = async () => {
+    if (ppPlatformOf(window.location.href) !== "ykt") return;
+    const logStore = useLogStore();
+    const progressStore = useProgressStore();
+    const onlyAnswer = readYktParam(PP_KEY.MODE, PP_KEY.ONLY_ANSWER, false);
+    const autoPlay = readYktParam(PP_KEY.VIDEO, "自动播放", true);
+    const autoNext = readYktParam(PP_KEY.YKT_CHAPTER, PP_KEY.AUTO_NEXT, true);
+    ensureYktScreenGuard();
+    logStore.addLog("检测到雨课堂课堂互动页面，开始自动学习", "primary");
+    if (onlyAnswer) {
+      logStore.addLog("仅答题模式：跳过课堂互动任务", "info");
+      return;
+    }
+    if (!autoPlay) {
+      logStore.addLog("自动播放已关闭，跳过课堂互动任务", "warning");
+      return;
+    }
+    const frameOf = () => {
+      try {
+        return document.querySelector(YKT_SEL.classroomFrame) || document.querySelector(".lesson-report-mobile") || null;
+      } catch (e) {
+        return null;
+      }
+    };
+    const frameDocOf = (frame) => {
+      try {
+        const doc = frame && frame.contentDocument;
+        if (!doc || !doc.body) return null;
+        const href = String((doc.location && doc.location.href) || "");
+        if (!href || href === "about:blank") return null;
+        return doc;
+      } catch (e) {
+        return null;
+      }
+    };
+    let frameDoc = null;
+    for (let i = 0; i < 60; i += 1) {
+      frameDoc = frameDocOf(frameOf());
+      if (frameDoc) break;
+      await afkWait(500);
+    }
+    let useTopFallback = false;
+    if (!frameDoc) {
+      if (yktFindMedia(document)) {
+        useTopFallback = true;
+        logStore.addLog("未找到课堂 iframe，改为接管页面内的课堂媒体", "warning");
+      } else {
+        logStore.addLog("未找到课堂播放器（iframe 未就绪或跨域），请刷新重试", "warning");
+        return;
+      }
+    }
+    const attemptedKeys = new Set();
+    const segIds = new WeakMap();
+    let segSeq = 0;
+    const segIdOf = (el) => {
+      let id = segIds.get(el);
+      if (!id) {
+        segSeq += 1;
+        id = `seg${segSeq}`;
+        segIds.set(el, id);
+      }
+      return id;
+    };
+    let endedCount = 0;
+    let failedCount = 0;
+    let emptyTicks = 0;
+    let frameUnreadable = false;
+    for (let guard = 0; guard < 80; guard += 1) {
+      yktDismissPopups(logStore, useTopFallback ? document : (frameDoc || document));
+      // iframe 可能被播放器重建：每轮重新取一次；新 frame 不可读时不要退回旧 doc
+      if (!useTopFallback) {
+        const nextFrame = frameOf();
+        const nextDoc = frameDocOf(nextFrame);
+        if (nextFrame && !nextDoc) {
+          frameUnreadable = true;
+          emptyTicks += 1;
+          if (emptyTicks >= 6) break;
+          await afkWait(1500);
+          continue;
+        }
+        if (nextDoc) {
+          frameUnreadable = false;
+          frameDoc = nextDoc;
+        }
+      }
+      const rootDoc = useTopFallback ? document : frameDoc;
+      let media = null;
+      let mediaKey = "";
+      try {
+        const list = Array.from(rootDoc.querySelectorAll("video, audio"));
+        for (const el of list) {
+          if (yktMediaFinished(el)) continue;
+          // 同一元素换源（auto-next 复用播放器）要按新资源重新识别
+          const src = String(el.currentSrc || el.src || "");
+          // 无 URL 的媒体也必须按元素区分，避免多个元素共用同一个 key 漏播
+          const key = `${segIdOf(el)}|${src || "element"}`;
+          if (attemptedKeys.has(key)) continue;
+          media = el;
+          mediaKey = key;
+          break;
+        }
+      } catch (e) {
+        media = null;
+        mediaKey = "";
+      }
+      if (!media) {
+        emptyTicks += 1;
+        if (emptyTicks >= 6) break;
+        await afkWait(1500);
+        continue;
+      }
+      emptyTicks = 0;
+      attemptedKeys.add(mediaKey);
+      const label = media.tagName.toLowerCase() === "audio" ? "音频" : "视频";
+      logStore.addLog(`开始播放课堂${label}`, "primary");
+      progressStore.update({ taskName: "课堂互动", type: label, isPlaying: true, detail: "课堂播放中" });
+      const reason = await yktPlayMedia(media, { getRate: yktEffectiveRate, title: `课堂互动${label}` });
+      if (reason === "ended") endedCount += 1;
+      else failedCount += 1;
+      logStore.addLog(
+        reason === "ended" ? `课堂${label}播放完成` : `课堂${label}播放中断，继续检查下一段`,
+        reason === "ended" ? "success" : "warning",
+      );
+      await afkWait(800);
+    }
+    const uiDone = yktUiProgressDone(document);
+    if (frameUnreadable && !uiDone) {
+      progressStore.update({ isPlaying: false, detail: "课堂 iframe 丢失，未确认全部段完成" });
+      logStore.addLog("课堂 iframe 中途不可读，无法确认剩余片段，已停留当前页，请手动检查", "warning");
+      return;
+    }
+    if (failedCount > 0 || (!endedCount && !uiDone)) {
+      progressStore.update({ isPlaying: false, detail: "课堂互动未确认完成，请手动检查" });
+      logStore.addLog(
+        failedCount > 0
+          ? `课堂互动有 ${failedCount} 段未确认播放完成，已停留当前页，请手动检查`
+          : "课堂互动未能确认播放完成，已停留当前页，请手动检查",
+        "warning",
+      );
+      return;
+    }
+    progressStore.update({ isPlaying: false, detail: "课堂互动已完成" });
+    logStore.addLog("课堂互动内容已播放完成", "success");
+    if (!autoNext) {
+      logStore.addLog("自动切换已关闭，请手动返回课程目录", "warning");
+      return;
+    }
+    await afkWait(1500);
+    await yktReturnToCourse(logStore);
+  };
+
+  // 雨课堂课件页（/studentCards）：有任务树就按任务树处理，否则按课件处理
+  const useYktStudentCardsLogic = async () => {
+    if (ppPlatformOf(window.location.href) !== "ykt") return;
+    const logStore = useLogStore();
+    const progressStore = useProgressStore();
+    const onlyAnswer = readYktParam(PP_KEY.MODE, PP_KEY.ONLY_ANSWER, false);
+    const autoPlay = readYktParam(PP_KEY.VIDEO, "自动播放", true);
+    const autoNext = readYktParam(PP_KEY.YKT_CHAPTER, PP_KEY.AUTO_NEXT, true);
+    ensureYktScreenGuard();
+    logStore.addLog("检测到雨课堂课件页面，开始自动处理", "primary");
+    let found = false;
+    for (let i = 0; i < 40; i += 1) {
+      if (yktJobs().length || document.querySelector(YKT_SEL.pptSlide)
+        || document.querySelector(YKT_SEL.videoBox) || yktFindMedia(document)) {
+        found = true;
+        break;
+      }
+      await afkWait(500);
+    }
+    if (yktJobs().length) return useYktCourseLogic();
+    if (onlyAnswer) {
+      logStore.addLog("仅答题模式：跳过课件任务", "info");
+      return;
+    }
+    if (!autoPlay) {
+      logStore.addLog("自动播放已关闭，跳过课件任务", "warning");
+      return;
+    }
+    if (!found) {
+      logStore.addLog("当前页面没有可自动处理的课件内容，请手动选择课程/课件", "warning");
+      return;
+    }
+    const result = await useYktPptRead(logStore);
+    if (!result || (!result.advancedPages && !result.playedVideos)) {
+      progressStore.update({ isPlaying: false, detail: "课件未处理到内容，请手动检查" });
+      logStore.addLog("课件页没有可确认处理的内容（可能未加载完成），已停留当前页", "warning");
+      return;
+    }
+    if (result.failedVideos > 0 || result.pendingPages > 0 || result.pendingBoxes > 0) {
+      const detail = [
+        result.failedVideos > 0 ? `${result.failedVideos} 个视频未确认完成` : "",
+        result.pendingPages > 0 ? `还有 ${result.pendingPages} 页未读` : "",
+        result.pendingBoxes > 0 ? `还有 ${result.pendingBoxes} 个课件视频未处理` : ""
+      ].filter(Boolean).join("、");
+      progressStore.update({ isPlaying: false, detail: `课件未完成：${detail}` });
+      logStore.addLog(`课件未全部完成（${detail}），已停留当前页，请手动检查`, "warning");
+      return;
+    }
+    progressStore.update({ isPlaying: false, detail: "课件处理完成" });
+    if (!autoNext) {
+      logStore.addLog("自动切换已关闭，请手动返回课程目录", "warning");
+      return;
+    }
+    await afkWait(1500);
+    await yktReturnToCourse(logStore);
+  };
+
+  // 雨课堂 pro/lms 旧版/新版课程页：专用流程
+  const useYktProLmsLogic = async () => {
+    if (ppPlatformOf(window.location.href) !== "ykt") return;
+    const logStore = useLogStore();
+    const progressStore = useProgressStore();
+    const autoPlay = readYktParam(PP_KEY.VIDEO, "自动播放", true);
+    const autoNext = readYktParam(PP_KEY.YKT_CHAPTER, PP_KEY.AUTO_NEXT, true);
+    const yktMode = (() => {
+      const on = (key) => readYktParam(PP_KEY.MODE, key, false);
+      if (on(PP_KEY.ONLY_ANSWER)) return "answer";
+      if (on(PP_KEY.ONLY_VIDEO)) return "video";
+      if (on(PP_KEY.REVIEW)) return "review";
+      return "normal";
+    })();
+    const restudy = yktMode === "review";
+    ensureYktScreenGuard();
+    logStore.addLog("检测到雨课堂 pro/lms 课程页面，开始自动学习", "primary");
+    if (yktMode === "answer") {
+      logStore.addLog("pro/lms 仅答题模式：该页面暂不支持自动答题，请到学习空间任务树页面答题", "warning");
+      return;
+    }
+
+    // 旧版：左侧 leaf-detail 列表，点击任务通常新开标签页；本页不做播放成功判定
+    const leafDetails = Array.from(document.querySelectorAll(".leaf-detail"));
+    const headerBar = document.querySelector(".header-bar");
+    if (leafDetails.length && !headerBar) {
+      const courseId = (() => {
+        try {
+          const params = new URLSearchParams(location.search);
+          return params.get("classroom_id") || params.get("classroomId") || location.pathname;
+        } catch (e) {
+          return location.pathname;
+        }
+      })();
+      const cursorKey = `pp_ykt_pro_leaf_cursor:${courseId}`;
+      let cursor = 0;
+      try { cursor = Number(localStorage.getItem(cursorKey)) || 0; } catch (e) { cursor = 0; }
+      if (cursor >= leafDetails.length) cursor = 0;
+      let target = -1;
+      for (let i = 0; i < leafDetails.length; i += 1) {
+        const index = (cursor + i) % leafDetails.length;
+        const leaf = leafDetails[index];
+        if (!leaf) continue;
+        const icon = leaf.querySelector("i");
+        const cls = icon ? String(icon.className || "") : "";
+        if (!/shipin/.test(cls)) continue;
+        if (/yuanquangou|finished|is-finished/i.test(String(leaf.className || ""))) continue;
+        target = index;
+        break;
+      }
+      if (target < 0) {
+        logStore.addLog("pro/lms 旧版页面没有未完成的视频任务", "success");
+        try { localStorage.removeItem(cursorKey); } catch (e) {}
+        return;
+      }
+      let clicked = false;
+      try { leafDetails[target].click(); clicked = true; } catch (e) { clicked = false; }
+      if (!clicked) {
+        logStore.addLog("pro/lms 旧版：点击任务失败，已停止，请手动打开", "warning");
+        return;
+      }
+      try { localStorage.setItem(cursorKey, String(target + 1)); } catch (e) {}
+      logStore.addLog(
+        `pro/lms 旧版：已打开第 ${target + 1}/${leafDetails.length} 个视频任务（通常会新开标签页，请在播放页完成后回到本页，脚本会按游标继续下一个）`,
+        "primary",
+      );
+      return;
+    }
+
+    // 新版：.header-bar + .btn-next
+    const readState = () => {
+      try {
+        const header = document.querySelector(".header-bar");
+        const first = header && header.firstElementChild;
+        const title = first ? String(first.innerText || "").trim() : "";
+        const typeClass = first && first.firstElementChild
+          ? String(first.firstElementChild.getAttribute("class") || "")
+          : "";
+        const statusEl = document.querySelector(".viewContainer section.title")
+          || document.querySelector("section.title");
+        const status = statusEl && statusEl.lastElementChild
+          ? String(statusEl.lastElementChild.innerText || "")
+          : "";
+        return { title, typeClass, status };
+      } catch (e) {
+        return { title: "", typeClass: "", status: "" };
+      }
+    };
+    // 进度文案要精确：不能把“未达到98%”“198%”“尚未完成”当成完成
+    const proStatusDone = (text) => {
+      const str = String(text || "");
+      // 只用独立的完成 token，避免“尚未完成/未达到100%”等文案误判
+      return str.split(/[\s,，;；|/]+/).filter(Boolean)
+        .some((token) => token === "100%" || token === "已完成");
+    };
+    const taskIdentityOf = (state) => `${state.title}|${state.typeClass}`;
+    // 返回 done / changed / timeout：期间任务被手动切换时立即取消本轮推进
+    const waitStatusDone = async (timeoutMs, identity) => {
+      const startAt = Date.now();
+      while (Date.now() - startAt < timeoutMs) {
+        const now = readState();
+        if (identity && taskIdentityOf(now) !== identity) return "changed";
+        if (proStatusDone(now.status)) return "done";
+        await afkWait(800);
+      }
+      return "timeout";
+    };
+    const clickNextAndWait = async () => {
+      const btn = document.querySelector(".btn-next");
+      if (!btn || !btn.isConnected) return { ok: false, reason: "未找到可用的下一节按钮" };
+      try {
+        const rect = btn.getBoundingClientRect();
+        if (rect && rect.width === 0) return { ok: false, reason: "下一节按钮不可见" };
+        if (btn.disabled) return { ok: false, reason: "下一节按钮被禁用" };
+      } catch (e) {}
+      const before = { url: location.href, state: readState() };
+      try {
+        const move = new Event("mousemove", { bubbles: true });
+        move.clientX = 9999;
+        move.clientY = 9999;
+        btn.dispatchEvent(move);
+        btn.dispatchEvent(new Event("click"));
+      } catch (e) {
+        return { ok: false, reason: "点击下一节失败" };
+      }
+      const startAt = Date.now();
+      while (Date.now() - startAt < 10000) {
+        await afkWait(600);
+        const now = readState();
+        if (location.href !== before.url
+          || now.title !== before.state.title
+          || now.typeClass !== before.state.typeClass) {
+          await afkWait(1500);
+          return { ok: true };
+        }
+      }
+      return { ok: false, reason: "点击下一节后页面没有变化" };
+    };
+
+    for (let guard = 0; guard < 60; guard += 1) {
+      yktDismissPopups(logStore);
+      const state = readState();
+      const isVideo = /shipin/.test(state.typeClass) || (!state.typeClass && !!document.querySelector("video"));
+      const isKnownOther = /tuwen|taolun|zuoye|kaoshi|ketang/.test(state.typeClass);
+      if (!isVideo && !isKnownOther) {
+        logStore.addLog(`pro/lms 未识别的任务类型（${state.title || "未知"}），已停止自动切换，请手动检查`, "warning");
+        return;
+      }
+      if (isVideo) {
+        if (!restudy && proStatusDone(state.status)) {
+          logStore.addLog(`已完成：${state.title || "视频"}`, "success");
+          await afkWait(1000);
+        } else if (!autoPlay) {
+          logStore.addLog("自动播放已关闭，停止 pro/lms 自动学习", "warning");
+          return;
+        } else {
+          let media = null;
+          for (let i = 0; i < 20 && !media; i += 1) {
+            media = yktFindMedia(document, { preferTag: "video" });
+            if (!media) await afkWait(1000);
+          }
+          if (!media) {
+            logStore.addLog(`未找到视频播放器：${state.title || "视频"}，请手动检查`, "warning");
+            return;
+          }
+          const identity = taskIdentityOf(state);
+          progressStore.update({ taskName: state.title || "雨课堂视频", type: "视频", isPlaying: true });
+          const reason = await yktPlayMedia(media, {
+            getRate: yktEffectiveRate,
+            restart: restudy,
+            title: state.title || "雨课堂视频"
+          });
+          progressStore.update({ isPlaying: false });
+          if (reason !== "ended") {
+            logStore.addLog(`播放中断：${state.title || "视频"}，已停止自动切换，请手动检查`, "warning");
+            return;
+          }
+          const settled = await waitStatusDone(15000, identity);
+          if (settled === "changed") {
+            logStore.addLog("等待进度落账期间任务已被切换，已停止本轮推进", "warning");
+            return;
+          }
+          if (settled !== "done") {
+            logStore.addLog(`视频已播完，但平台进度未更新为完成（${state.title || "视频"}），已停止自动切换，请手动刷新确认`, "warning");
+            return;
+          }
+          const afterPlay = readState();
+          if (taskIdentityOf(afterPlay) !== identity) {
+            logStore.addLog("任务在播放完成后被切换，已停止本轮推进", "warning");
+            return;
+          }
+          logStore.addLog(`播放完成：${state.title || "视频"}`, "success");
+        }
+      } else {
+        const isAnswerType = /zuoye|kaoshi/.test(state.typeClass);
+        if (isAnswerType && yktMode !== "video") {
+          logStore.addLog(`pro/lms 暂不支持自动答题（${state.title || state.typeClass}），已停止自动切换，请手动处理`, "warning");
+          return;
+        }
+        logStore.addLog(`跳过暂不自动处理的类型：${state.title || state.typeClass}`, "info");
+        await afkWait(1500);
+      }
+      if (!autoNext) {
+        logStore.addLog("自动切换已关闭，请手动切换下一节", "warning");
+        return;
+      }
+      const moved = await clickNextAndWait();
+      if (!moved.ok) {
+        logStore.addLog(`pro/lms 停止自动切换：${moved.reason}`, "warning");
+        return;
+      }
     }
   };
 
@@ -20566,12 +21579,13 @@ function createPPZhsQueue(options = {}) {
   const yktLogicRules = [
     { keyword: "changjiang-exam.yuketang.cn", logic: useYktExamLogic },
     { keyword: "/v2/web/studentLog", logic: useYktCourseLogic },
-    { keyword: "/v2/web/student-lesson-report", logic: useYktCourseLogic },
+    { keyword: "/v2/web/student-lesson-report", logic: useYktClassroomLogic },
     { keyword: "/ai-workspace/lms-graph", logic: useYktCourseLogic },
     { keyword: "/m/v2/course/normalcourse/logs", logic: useYktCourseLogic },
-    { keyword: "/pro/lms", logic: useYktCourseLogic },
+    { keyword: "/pro/lms", logic: useYktProLmsLogic },
     { keyword: "/v2/web/studentcards", logic: useYktCourseLogic },
-    { keyword: "/v2/web/studentcard/", logic: useYktCourseLogic }
+    { keyword: "/v2/web/studentcard/", logic: useYktCourseLogic },
+    { keyword: "/studentCards", logic: useYktStudentCardsLogic }
   ];
 
   const urlLogicGroups = {
@@ -20675,7 +21689,25 @@ function createPPZhsQueue(options = {}) {
           const modeLabel = getCxModeLabel();
           if (modeLabel) logStore.addLog(modeLabel, "info");
           startAfkHeartbeat({ isScriptActive: () => isShow.value });
+          const expectedHref = String(url22 || window.location.href);
+          const urlKeyOf = (value) => {
+            try {
+              const parsed = new URL(value, window.location.href);
+              // 只比路由身份：平台常在等待期间 replaceState 清理 query/hash 参数
+              const hashRoute = parsed.hash && parsed.hash.indexOf("#/") === 0
+                ? parsed.hash.split("?")[0]
+                : "";
+              return `${parsed.origin}${parsed.pathname}${hashRoute}`;
+            } catch (e) {
+              return String(value || "");
+            }
+          };
           const _ppRunLogic = () => {
+            if (urlKeyOf(window.location.href) !== urlKeyOf(expectedHref)) {
+              ppSetLessonRuntimeActive(false);
+              logStore.addLog("页面地址已变化，已跳过本次自动逻辑", "info");
+              return;
+            }
             if (cxAnswerLogic && cxAnswerKind !== "notes" && ppCxHasCompletedAnswerState(document)) {
               if (cxAnswerKind !== "work") _GM_setValue('pp_exam_sequential', false);
               ppSetLessonRuntimeActive(false);
@@ -20683,7 +21715,20 @@ function createPPZhsQueue(options = {}) {
               return;
             }
             ppSetLessonRuntimeActive(true);
-            logic();
+            try {
+              const result = logic();
+              if (result && typeof result.catch === "function") {
+                result.catch((error) => {
+                  ppSetLessonRuntimeActive(false);
+                  try { useProgressStore().update({ isPlaying: false }); } catch (e) {}
+                  logStore.addLog(`页面逻辑执行出错：${error && error.message ? error.message : error}`, "danger");
+                });
+              }
+            } catch (error) {
+              ppSetLessonRuntimeActive(false);
+              try { useProgressStore().update({ isPlaying: false }); } catch (e) {}
+              logStore.addLog(`页面逻辑执行出错：${error && error.message ? error.message : error}`, "danger");
+            }
           };
           ppWaitPageLoaded(10000).then((reason) => {
             if (reason === "timeout") {
