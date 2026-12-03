@@ -7762,6 +7762,20 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
 
+  // "on" / "off" / "unknown"：unknown 表示当前平台没有「激活挂机」开关，不做提醒
+  const readGlobalAfkState = () => {
+    try {
+      const store = useConfigStore();
+      const parts = store.platformParams?.[store.platformName]?.parts || [];
+      const modePart = parts.find((p) => p.name === PP_KEY.MODE);
+      const param = (modePart?.params || []).find((p) => p.name === PP_KEY.STANDBY);
+      if (!param) return "unknown";
+      return param.value ? "on" : "off";
+    } catch (e) {
+      return "unknown";
+    }
+  };
+
   const PpWorkerTimer = (() => {
     let worker = null;
     let seq = 0;
@@ -7831,8 +7845,313 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   };
   const afkInterval = (cb, ms) => afkIntervalHandle(cb, ms);
 
+  // 当前页面是否还有脚本逻辑真正在跑（提示类/只读页会置 false，避免在无事可做的页面提醒）
+  let ppLessonRuntimeActive = false;
+  let ppAfkGuardRefresh = null;
+  const ppSetLessonRuntimeActive = (active) => {
+    const next = Boolean(active);
+    const prev = ppLessonRuntimeActive;
+    ppLessonRuntimeActive = next;
+    // 页面已经隐藏但开始干活时，守卫需要立刻重新评估一次，否则整轮漏报
+    if (next && !prev && typeof ppAfkGuardRefresh === "function") {
+      try { ppAfkGuardRefresh(); } catch (e) {}
+    }
+  };
+  const ppLessonRuntimeIsActive = () => ppLessonRuntimeActive;
+
+  // 已知不需要挂机提醒的页面：SPA 路由切换后也能实时判断
+  const ppIsCxLikeHost = (href) => {
+    try {
+      return /(^|\.)(chaoxing\.com|xuexitong\.com|xueyinonline\.com|edu\.cn|nbdlib\.cn|hnsyu\.net|gdhkmooc\.com|sslibrary\.com)$/i.test(new URL(href).hostname);
+    } catch (e) {
+      return false;
+    }
+  };
+
+  const ppAfkReminderUrlAllows = () => {
+    try {
+      const href = window.location.href;
+      const zhsExamKind = ppZhsSharedExamPageKind(href);
+      if (zhsExamKind) return zhsExamKind === "answer";
+      if (ppIsZhsReadOnlyPage(href)) return false;
+      if (ppIsZhsMasteryReadOnlyPage(href)) return false;
+      if (ppIsCxLikeHost(href) && ppCxIsBlockedAnswerPage(href)) return false;
+      return true;
+    } catch (e) {
+      return true;
+    }
+  };
+
+  const ppAfkIsTopWindow = () => {
+    try { return window.top === window; } catch (e) { return false; }
+  };
+
+  let ppCaptchaFlashActiveUntil = 0;
+  const PP_AFK_TITLE_PREFIX = "【请开启激活挂机】";
+  const ppAfkTitleWithoutPrefix = (title) => {
+    const text = String(title == null ? "" : title);
+    return text.indexOf(PP_AFK_TITLE_PREFIX) === 0 ? text.slice(PP_AFK_TITLE_PREFIX.length) : text;
+  };
+
+  const PP_AFK_REMINDER_MESSAGE =
+    "浏览器已最小化或切到后台，但「激活挂机」没有开启。请回到页面打开网课小助手面板，进入「配置」→「模式设置」，打开「激活挂机」开关，否则脚本可能无法正常工作。";
+  const PP_AFK_REMINDER_LOG =
+    "检测到浏览器最小化且未开启「激活挂机」：请在「配置」→「模式设置」中打开「激活挂机」开关，否则脚本可能无法正常工作";
+
+  // 通知统一由顶层页面发送并去重：子框架只请求顶层发，避免父子各弹一条
+  const ppAfkNotifyDesktop = () => {
+    let granted = false;
+    try {
+      granted = typeof Notification !== "undefined" && Notification.permission === "granted";
+    } catch (e) {
+      granted = false;
+    }
+    if (!granted) return false;
+    const now = Date.now();
+    try {
+      if (window.__ppAfkNotifiedAt && now - window.__ppAfkNotifiedAt < 60000) return false;
+      window.__ppAfkNotifiedAt = now;
+    } catch (e) {}
+    ppDeskNotify("网课小助手", PP_AFK_REMINDER_MESSAGE, "pp-afk-reminder");
+    return true;
+  };
+
+  try {
+    if (ppAfkIsTopWindow()) {
+      window.addEventListener("message", (event) => {
+        const data = event && event.data;
+        if (data && data.source === "pp-afk-reminder" && data.action === "notify") ppAfkNotifyDesktop();
+      });
+    }
+  } catch (e) {}
+
+  // 浏览器最小化/切到后台且未开启「激活挂机」时提醒用户：
+  // 每次进入隐藏状态最多提醒 3 次（间隔 1 分钟），并让标签页标题闪烁提示
+  const installAfkVisibilityGuard = (() => {
+    let installed = false;
+    return (options) => {
+      if (installed) return;
+      installed = true;
+      const opts = options || {};
+      const isScriptActive = typeof opts.isScriptActive === "function" ? opts.isScriptActive : () => true;
+      const addLog = (text, type) => {
+        try {
+          const store = opts.logStore || useLogStore();
+          store.addLog(text, type);
+        } catch (e) {}
+      };
+      const MAX_REMINDERS = 3;
+      const REPEAT_MS = 60000;
+      const HIDDEN_DELAY_MS = 5000;
+      const FLASH_AFTER_RETURN_MS = 5000;
+      const FLASH_MAX_MS = 10 * 60 * 1000;
+      const canFlashTitle = ppAfkIsTopWindow();
+      let reminderCount = 0;
+      let repeatTimer = null;
+      let returnTimer = null;
+      let hiddenTimer = null;
+      let titleTimer = null;
+      let originTitle = "";
+      let lastWrittenTitle = null;
+      let flashStartedAt = 0;
+
+      // 只还原“自己最后写入的标题”，避免把验证码闪烁或 SPA 更新后的标题覆盖掉
+      const restoreTitleIfOwned = () => {
+        let current = null;
+        try { current = document.title; } catch (e) { current = null; }
+        if (lastWrittenTitle !== null && current === lastWrittenTitle) {
+          try { document.title = originTitle; } catch (e) {}
+        }
+        originTitle = "";
+        lastWrittenTitle = null;
+      };
+      const stopTitleFlash = () => {
+        if (titleTimer) {
+          clearInterval(titleTimer);
+          titleTimer = null;
+        }
+        restoreTitleIfOwned();
+      };
+      const flashShouldRun = () => Boolean(titleTimer) &&
+        readGlobalAfkState() === "off" &&
+        ppLessonRuntimeIsActive() &&
+        ppAfkReminderUrlAllows() &&
+        Date.now() - flashStartedAt < FLASH_MAX_MS;
+      const startTitleFlash = () => {
+        if (titleTimer || !canFlashTitle) return;
+        try { originTitle = document.title == null ? "" : String(document.title); } catch (e) { originTitle = ""; }
+        lastWrittenTitle = originTitle;
+        flashStartedAt = Date.now();
+        let flip = false;
+        titleTimer = setInterval(() => {
+          if (!flashShouldRun()) {
+            stopTitleFlash();
+            return;
+          }
+          try {
+            if (typeof zhCaptchaNode === "function" && zhCaptchaNode()) {
+              stopTitleFlash();
+              return;
+            }
+          } catch (e) {}
+          let currentTitle = "";
+          try { currentTitle = document.title; } catch (e) { currentTitle = ""; }
+          if (Date.now() < ppCaptchaFlashActiveUntil || currentTitle.indexOf("【需验证】") === 0) {
+            // 验证码闪烁优先，避免把它写进快照
+            stopTitleFlash();
+            return;
+          }
+          if (lastWrittenTitle !== null && currentTitle !== lastWrittenTitle && currentTitle !== originTitle) {
+            // 页面自己改了标题（SPA 路由/播放器），收养新标题，避免把新标题覆盖回旧值
+            originTitle = currentTitle;
+          }
+          flip = !flip;
+          const next = flip ? PP_AFK_TITLE_PREFIX + originTitle : originTitle;
+          try {
+            document.title = next;
+            lastWrittenTitle = next;
+          } catch (e) {}
+        }, 1200);
+      };
+      const clearRepeat = () => {
+        if (repeatTimer) {
+          clearTimeout(repeatTimer);
+          repeatTimer = null;
+        }
+      };
+      const clearReturn = () => {
+        if (returnTimer) {
+          clearTimeout(returnTimer);
+          returnTimer = null;
+        }
+      };
+      const clearHidden = () => {
+        if (hiddenTimer) {
+          clearTimeout(hiddenTimer);
+          hiddenTimer = null;
+        }
+      };
+      const isPageHidden = () => {
+        try {
+          return document.hidden === true || document.visibilityState === "hidden";
+        } catch (e) {
+          return false;
+        }
+      };
+      const isScriptActiveSafely = () => {
+        try {
+          return Boolean(isScriptActive());
+        } catch (e) {
+          return false;
+        }
+      };
+      // 尽量让桌面通知能真正送达：未开启「激活挂机」时，借用户的一次真实点击申请通知权限。
+      // 条件不满足或请求失败时不消耗机会，只做 10 分钟节流，最多尝试 3 次。
+      let permissionReqAt = 0;
+      let permissionReqCount = 0;
+      const askNotifyPermission = (event) => {
+        try {
+          if (typeof Notification === "undefined") return;
+          if (Notification.permission !== "default") return;
+          if (typeof Notification.requestPermission !== "function") return;
+          if (event && event.isTrusted === false) return;
+          const activation = typeof navigator !== "undefined" ? navigator.userActivation : null;
+          if (activation && activation.isActive === false) return;
+          if (readGlobalAfkState() !== "off") return;
+          if (!ppLessonRuntimeIsActive() || !ppAfkReminderUrlAllows()) return;
+          if (!isScriptActiveSafely()) return;
+          const now = Date.now();
+          if (now - permissionReqAt < 10 * 60 * 1000) return;
+          if (permissionReqCount >= 3) return;
+          permissionReqAt = now;
+          permissionReqCount += 1;
+          Promise.resolve(Notification.requestPermission()).catch(() => {});
+        } catch (e) {}
+      };
+      const onUserGesture = (event) => askNotifyPermission(event);
+      const shouldRemind = () => {
+        if (!isPageHidden()) return false;
+        if (readGlobalAfkState() !== "off") return false;
+        if (!ppLessonRuntimeIsActive()) return false;
+        if (!ppAfkReminderUrlAllows()) return false;
+        return isScriptActiveSafely();
+      };
+      const notifyUser = () => {
+        if (ppAfkIsTopWindow()) {
+          ppAfkNotifyDesktop();
+          return;
+        }
+        try {
+          window.top.postMessage({ source: "pp-afk-reminder", action: "notify" }, "*");
+        } catch (e) {
+          ppAfkNotifyDesktop();
+        }
+      };
+      const remind = () => {
+        reminderCount += 1;
+        notifyUser();
+        if (reminderCount === 1) {
+          startTitleFlash();
+          addLog(PP_AFK_REMINDER_LOG, "warning");
+        }
+      };
+      const scheduleRepeat = () => {
+        clearRepeat();
+        if (reminderCount >= MAX_REMINDERS) return;
+        repeatTimer = setTimeout(() => {
+          repeatTimer = null;
+          if (!shouldRemind()) return;
+          remind();
+          scheduleRepeat();
+        }, REPEAT_MS);
+      };
+      const handleVisibility = () => {
+        if (!isPageHidden()) {
+          clearHidden();
+          clearRepeat();
+          clearReturn();
+          if (titleTimer) {
+            returnTimer = setTimeout(() => {
+              returnTimer = null;
+              stopTitleFlash();
+            }, FLASH_AFTER_RETURN_MS);
+          }
+          return;
+        }
+        clearReturn();
+        clearRepeat();
+        reminderCount = 0;
+        clearHidden();
+        if (!shouldRemind()) return;
+        // 短暂切走（例如切到别的标签页看几秒）不打扰，持续隐藏才提醒
+        hiddenTimer = setTimeout(() => {
+          hiddenTimer = null;
+          if (!shouldRemind()) return;
+          remind();
+          scheduleRepeat();
+        }, HIDDEN_DELAY_MS);
+      };
+      const handlePageHide = () => {
+        clearHidden();
+        clearRepeat();
+        clearReturn();
+        stopTitleFlash();
+      };
+
+      ppAfkGuardRefresh = handleVisibility;
+      document.addEventListener("visibilitychange", handleVisibility);
+      document.addEventListener("click", onUserGesture, { capture: true, passive: true });
+      document.addEventListener("keydown", onUserGesture, { capture: true, passive: true });
+      window.addEventListener("pagehide", handlePageHide);
+      window.addEventListener("pageshow", handleVisibility);
+      // 页面可能在隐藏状态下才被脚本接管，先补一次状态检查
+      if (isPageHidden()) handleVisibility();
+    };
+  })();
+
   let _afkHeartbeatStarted = false;
-  const startAfkHeartbeat = () => {
+  const startAfkHeartbeat = (options) => {
+    installAfkVisibilityGuard(options);
     if (_afkHeartbeatStarted) return;
     if (!readGlobalAfk()) return;
     _afkHeartbeatStarted = true;
@@ -9765,6 +10084,85 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const ppCxTaskTab = (doc) => doc.querySelector("#prev_tab .prev_ul li.active");
 
+  // 学习通任务点类型的中文名，用于日志里说明“正在处理/完成了什么类型的任务点”
+  const PP_CX_TASK_TYPE_LABELS = {
+    video: "视频",
+    audio: "音频",
+    assignment: "测验/作业",
+    slideshow: "课件",
+    ebook: "电子书",
+    bookreader: "书籍阅读"
+  };
+  const ppCxTaskTypeLabel = (frameType) => PP_CX_TASK_TYPE_LABELS[frameType] || "任务点";
+
+  // 尽量取当前任务点的标题：先找 iframe 所在卡片的 .prev_title，再退回页面标题、iframe 内标题
+  const ppCxTaskPointTitle = (iframe) => {
+    const readText = (el) => {
+      const text = el ? String(el.textContent || "").replace(/\s+/g, " ").trim() : "";
+      return text ? text.slice(0, 40) : "";
+    };
+    // 只认“能归属到当前任务点”的标题：向上最多 6 层，每层必须只有一个 .prev_title；
+    // 共用容器里出现多个候选时不猜，交给后面的页面标题/iframe 标题
+    try {
+      const ownerDoc = (iframe && iframe.ownerDocument) || document;
+      const boundary = ownerDoc.documentElement;
+      let node = iframe && iframe.parentElement;
+      let depth = 0;
+      while (node && node !== boundary && depth < 6) {
+        let titles = [];
+        try {
+          titles = node.querySelectorAll ? node.querySelectorAll(".prev_title") : [];
+        } catch (e) {
+          titles = [];
+        }
+        if (titles && titles.length === 1) {
+          const titleEl = titles[0];
+          let ownedByOtherCard = false;
+          try {
+            const card = titleEl.closest ? titleEl.closest(".ans-attach-ct, .ans-attach-online, .ans-attach") : null;
+            ownedByOtherCard = Boolean(card) && card !== iframe && !(card.contains && card.contains(iframe));
+          } catch (e) {}
+          if (ownedByOtherCard) break;
+          const title = readText(titleEl);
+          if (title) return title;
+        } else if (titles && titles.length > 1) {
+          break;
+        }
+        node = node.parentElement;
+        depth += 1;
+      }
+    } catch (e) {}
+    try {
+      const ownerDoc = (iframe && iframe.ownerDocument) || document;
+      const mainTitles = ownerDoc.querySelectorAll ? ownerDoc.querySelectorAll("#mainid .prev_title") : [];
+      if (mainTitles && mainTitles.length === 1) {
+        const titleEl = mainTitles[0];
+        let ownedByOtherCard = false;
+        try {
+          const card = titleEl.closest ? titleEl.closest(".ans-attach-ct, .ans-attach-online, .ans-attach") : null;
+          ownedByOtherCard = Boolean(card) && card !== iframe && !(card.contains && card.contains(iframe));
+        } catch (e) {}
+        if (!ownedByOtherCard) {
+          const title = readText(titleEl);
+          if (title) return title;
+        }
+      }
+    } catch (e) {}
+    try {
+      const frameDoc = iframe && iframe.contentDocument;
+      if (frameDoc) {
+        const selectors = [".prev_title", ".tit", "h1", "h2"];
+        for (const selector of selectors) {
+          const title = readText(frameDoc.querySelector ? frameDoc.querySelector(selector) : null);
+          if (title) return title;
+        }
+        const frameTitle = frameDoc.title ? String(frameDoc.title).replace(/\s+/g, " ").trim().slice(0, 40) : "";
+        if (frameTitle) return frameTitle;
+      }
+    } catch (e) {}
+    return "";
+  };
+
   const ppCxContentFrameKey = () => {
     const chapterId = (String(window.location.search).match(/[?&]chapterId=(\d+)/) || [])[1] || "";
     const tab = ppCxTaskTab(document);
@@ -9999,6 +10397,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     window.__getAnswerTaskId__ = () => _globalTaskId;
 
     const watchIframe = async (documentElement, iframe, cardDoc) => {
+      ppSetLessonRuntimeActive(true);
       _resumeAdvance = null;
       if (_currentWatchSubscription) {
         _currentWatchSubscription.unsubscribe();
@@ -10124,16 +10523,63 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
             const endSig = ppCxAdvanceSig(cardDoc);
             if (endSig !== _advanceEndSig) {
               _advanceEndSig = endSig;
+              ppSetLessonRuntimeActive(false);
               logStore.addLog("本节任务点已全部完成，当前已是本课程最后一节，没有可跳转的下一节", "success");
               ppCxDeskNotify("网课小助手", "学习通本节任务已全部完成：当前已是最后一节，无需再切换");
             }
           }
           if (result === "missing") logStore.addLog("未找到可用的下一节按钮，自动切换已停止；若本页已是最后一节可忽略，否则请等目录加载完成后重试", "info");
         };
-        _currentWatchSubscription = rxjs.from(classified).pipe(rxjs.concatMap(({ iframe, type }) => executeFrame(iframe, type))).subscribe({
+        const taskTotal = classified.length;
+        let taskSeq = 0;
+        let taskFailed = false;
+        _currentWatchSubscription = rxjs.from(classified).pipe(rxjs.concatMap(({ iframe, type }) => (async () => {
+          if (!isCurrent()) return;
+          taskSeq += 1;
+          const taskIndex = taskSeq;
+          const taskType = ppCxTaskTypeLabel(type);
+          const taskTitle = ppCxTaskPointTitle(iframe);
+          const taskSuffix = taskTitle ? `：${taskTitle}` : "";
+          let status = "done";
+          try {
+            status = (await executeFrame(iframe, type)) || "done";
+          } catch (error) {
+            status = "failed";
+            taskFailed = true;
+            if (isCurrent()) {
+              logStore.addLog(`任务点 ${taskIndex}/${taskTotal} 处理出错（${taskType}）${taskSuffix}：${error && error.message ? error.message : error}`, "danger");
+            }
+          }
+          if (!isCurrent() || status === "failed") return;
+          if (status === "skipped") {
+            logStore.addLog(`任务点 ${taskIndex}/${taskTotal} 跳过（${taskType}）${taskSuffix}`, "primary");
+            return;
+          }
+          if (status === "pending") {
+            logStore.addLog(`任务点 ${taskIndex}/${taskTotal} 已填入待提交（${taskType}）${taskSuffix}，请检查后提交`, "warning");
+            return;
+          }
+          if (status === "incomplete") {
+            taskFailed = true;
+            logStore.addLog(`任务点 ${taskIndex}/${taskTotal} 未确认完成（${taskType}）${taskSuffix}，请检查`, "warning");
+            return;
+          }
+          logStore.addLog(
+            taskIndex < taskTotal
+              ? `任务点 ${taskIndex}/${taskTotal} 完成（${taskType}）${taskSuffix}，开始处理下一个任务点`
+              : `任务点 ${taskIndex}/${taskTotal} 完成（${taskType}）${taskSuffix}`,
+            "success"
+          );
+        })())).subscribe({
           complete: async () => {
             if (!isCurrent()) return;
             logStore.addLog("本页任务点已处理", "success");
+            if (taskFailed) {
+              // 有任务点抛错时不要自动离开本节，避免把未完成的任务点直接跳过
+              logStore.addLog("本页有任务点处理出错，已停止自动切换，请留在本页检查后手动点「下一节」", "warning");
+              ppCxDeskNotify("网课小助手", "学习通本页有任务点处理出错，已停止自动切换，请检查后手动继续");
+              return;
+            }
             await advance();
           }
         });
@@ -10859,7 +11305,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
           if (processingSimulatedId.current) {
             logStore.addLog(`该视频正在模拟播放中，跳过重复处理`, "warning");
-            return safeResolve();
+            return safeResolve("incomplete");
           }
           processingSimulatedId.current = objectId;
           simulateVideoPlay._currentObjectId = objectId;
@@ -11265,7 +11711,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
               logStore.addLog(`触发ended事件失败: ${e.message}`, "warning");
             }
             window._currentMediaInterval = null;
-            safeResolve();
+            safeResolve("done");
           };
 
           const verifyTaskPassedByStatus = async () => {
@@ -11321,7 +11767,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
               window._currentMediaInterval = null;
               progressStore.update({ isPlaying: false });
               releaseLock();
-              safeResolve();
+              safeResolve("incomplete");
               return;
             }
 
@@ -11336,7 +11782,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
               });
               clearOverlayAndBanner();
               releaseLock();
-              safeResolve();
+              safeResolve("incomplete");
               return;
             }
 
@@ -11452,7 +11898,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
                       isPlaying: false
                     });
                     window._currentMediaInterval = null;
-                    safeResolve();
+                    safeResolve("incomplete");
                   } else {
                     nextCompleteRetryWallMs = nowMs + completeRetryGapMs;
                     logStore.addLog(`完成上报未通过，${Math.round(completeRetryGapMs / 1000)}秒后重试(${completeRetryCount}/${maxCompleteRetries})...`, "warning");
@@ -11471,7 +11917,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
             logStore.addLog('答题期间模拟播放已被停止，结束处理', "warning");
             clearOverlayAndBanner();
             releaseLock();
-            safeResolve();
+            safeResolve("incomplete");
             return;
           }
 
@@ -11573,69 +12019,173 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           }
         }
         let isExecuted = false;
+        let settled = false;
+        let starting = false;
+        let startAttempts = 0;
+        let missingTicks = 0;
+        let lastProgressAt = Date.now();
+        let lastPosition = 0;
+        let healthFailures = 0;
+        let boundMedia = null;
+        let pauseListener = null;
         const afkEnabledPlay = readGlobalAfk();
         const playLoopId = 'play_media_' + Date.now();
         const healthCheckId = 'play_health_' + Date.now();
         let playLoopTimer = null;
+        const mediaNow = () => {
+          try {
+            return iframeDocument?.documentElement?.querySelector(mediaType) || null;
+          } catch (e) {
+            return null;
+          }
+        };
+        const stopLoop = () => {
+          if (afkEnabledPlay) {
+            BackgroundWorker.stop(playLoopId);
+            BackgroundWorker.stop(healthCheckId);
+          } else if (playLoopTimer) {
+            clearInterval(playLoopTimer);
+            playLoopTimer = null;
+          }
+        };
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          videoQuizStopped = true;
+          stopLoop();
+          try {
+            if (boundMedia && pauseListener) boundMedia.removeEventListener("pause", pauseListener);
+          } catch (e) {}
+          pauseListener = null;
+          boundMedia = null;
+          resolve(value);
+        };
         const playLoopCallback = async () => {
-          const mediaElement = iframeDocument.documentElement.querySelector(mediaType);
-          if (mediaElement && !isExecuted) {
-            await mediaElement.pause();
-            mediaElement.muted = true;
-            ppMuteOnce(mediaElement);
-            await zhWithTimeout(mediaElement.play(), 6, false);
-
-            mediaElement.playbackRate = playbackRate;
-            logStore.addLog(`播放成功，倍速：${playbackRate}x`, "primary");
-            const listener = async () => {
-
-              if (afkEnabledPlay) {
-                await new Promise(resolveDelay => {
-                  BackgroundWorker.start('play_resume_delay', () => { BackgroundWorker.stop('play_resume_delay'); resolveDelay(); }, 3000);
-                });
-              } else {
-                await delay(3);
+          if (settled) return;
+          try {
+            const mediaElement = mediaNow();
+            if (!mediaElement) {
+              missingTicks += 1;
+              if (missingTicks >= 12) {
+                logStore.addLog("未找到播放器元素，已跳过当前任务点，请检查页面", "danger");
+                finish("incomplete");
               }
-              try {
-                await zhWithTimeout(mediaElement.play(), 6, false);
-              } catch(e) {}
-              mediaElement.playbackRate = playbackRate;
-            };
-            mediaElement.addEventListener("pause", listener);
-            mediaElement.addEventListener("ended", () => {
-              logStore.addLog(`播放完成：${mediaType}`, "success");
-              mediaElement.removeEventListener("pause", listener);
-              videoQuizStopped = true;
-
-              BackgroundWorker.stop(healthCheckId);
-
-              mediaElement.pause();
-              const blockReplay = (e) => {
-                e.target.pause();
-              };
-              mediaElement.addEventListener("play", blockReplay);
-              resolve();
-            });
-            isExecuted = true;
-            if (afkEnabledPlay) {
-              BackgroundWorker.stop(playLoopId);
-            } else {
-              clearInterval(playLoopTimer);
-              playLoopTimer = null;
+              return;
             }
-
+            missingTicks = 0;
+            if (isExecuted) {
+              if (boundMedia && mediaElement !== boundMedia) {
+                logStore.addLog("播放器元素已被替换，当前任务点按未确认完成处理", "warning");
+                finish("incomplete");
+                return;
+              }
+              // 只以播放器的 ended 信号判完成，不按 currentTime 猜测
+              if (mediaElement.ended) {
+                finish("done");
+                return;
+              }
+              const current = Number(mediaElement.currentTime) || 0;
+              if (Math.abs(current - lastPosition) > 0.05) {
+                lastPosition = current;
+                lastProgressAt = Date.now();
+              }
+              if (Date.now() - lastProgressAt > 180000) {
+                logStore.addLog("视频超过 180 秒没有播放进度，已跳过当前任务点，请检查", "danger");
+                finish("incomplete");
+              }
+              return;
+            }
+            if (starting) return;
+            starting = true;
+            try {
+              await mediaElement.pause();
+              mediaElement.muted = true;
+              ppMuteOnce(mediaElement);
+              const started = (await zhWithTimeout(
+                Promise.resolve().then(() => mediaElement.play()).then(() => true),
+                6,
+                false
+              )) === true;
+              if (!started) {
+                startAttempts += 1;
+                if (startAttempts >= 8) {
+                  logStore.addLog("播放启动失败（浏览器拦自动播放或播放器未就绪），已跳过当前任务点，请手动点开视频", "danger");
+                  finish("incomplete");
+                } else if (startAttempts === 1 || startAttempts === 4) {
+                  logStore.addLog(`播放启动失败，稍后重试（${startAttempts}/8）`, "warning");
+                }
+                return;
+              }
+              mediaElement.playbackRate = playbackRate;
+              logStore.addLog(`播放成功，倍速：${playbackRate}x`, "primary");
+              boundMedia = mediaElement;
+              lastPosition = Number(mediaElement.currentTime) || 0;
+              lastProgressAt = Date.now();
+              pauseListener = async () => {
+                if (settled) return;
+                if (afkEnabledPlay) {
+                  await new Promise(resolveDelay => {
+                    BackgroundWorker.start('play_resume_delay', () => { BackgroundWorker.stop('play_resume_delay'); resolveDelay(); }, 3000);
+                  });
+                } else {
+                  await delay(3);
+                }
+                if (settled) return;
+                const resumed = (await zhWithTimeout(
+                  Promise.resolve().then(() => mediaElement.play()).then(() => true),
+                  6,
+                  false
+                )) === true;
+                if (resumed) {
+                  healthFailures = 0;
+                } else {
+                  healthFailures += 1;
+                  if (healthFailures === 1 || healthFailures === 4) {
+                    logStore.addLog("视频暂停后自动恢复失败，稍后重试", "warning");
+                  }
+                }
+                mediaElement.playbackRate = playbackRate;
+              };
+              mediaElement.addEventListener("pause", pauseListener);
+              mediaElement.addEventListener("ended", () => {
+                if (settled) return;
+                logStore.addLog(`播放完成：${mediaType}`, "success");
+                try { mediaElement.pause(); } catch (e) {}
+                const blockReplay = (e) => {
+                  try { e.target.pause(); } catch (err) {}
+                };
+                mediaElement.addEventListener("play", blockReplay);
+                finish("done");
+              });
+              isExecuted = true;
+            } finally {
+              starting = false;
+            }
             if (afkEnabledPlay) {
               BackgroundWorker.start(healthCheckId, () => {
+                if (settled) return;
                 try {
-                  const el = iframeDocument.documentElement.querySelector(mediaType);
+                  const el = mediaNow();
                   if (el && el.paused && !el.ended) {
-                    el.play().catch(() => {});
+                    const playing = el.play();
+                    if (playing && typeof playing.then === "function") {
+                      playing.then(() => { healthFailures = 0; }, () => {
+                        healthFailures += 1;
+                        if (healthFailures >= 12) {
+                          logStore.addLog("挂机健康检查多次无法恢复播放，已跳过当前任务点", "danger");
+                          finish("incomplete");
+                        }
+                      });
+                    }
                     el.playbackRate = playbackRate;
                   }
                 } catch (e) {}
               }, 5000);
               logStore.addLog('挂机模式视频健康检查已启动', 'success');
             }
+          } catch (error) {
+            logStore.addLog(`播放处理出错：${error && error.message ? error.message : error}`, "danger");
+            finish("incomplete");
           }
         };
         if (afkEnabledPlay) {
@@ -11681,26 +12231,25 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       }
     };
     const handleAssignment = async (iframe, iframeDocument, iframeWindow) => {
-            const taskId = _globalTaskId;
-      return new Promise((resolve) => {
-        (async () => {
-        if (!iframeDocument || ppCxHasCompletedAnswerState(iframeDocument, iframe))
-          return resolve();
+      const taskId = _globalTaskId;
+      if (!iframeDocument || ppCxHasCompletedAnswerState(iframeDocument, iframe))
+        return "skipped";
 
-        decodeCipherFontSafe(iframeDocument);
-                const handler = new CxQuestionHandler("zj", iframe);
-        await handler.init();
-        if (taskId !== _globalTaskId || iframe.contentDocument !== iframeDocument
-          || ppCxHasCompletedAnswerState(iframeDocument, iframe)) {
-          return resolve();
-        }
-        const canSubmit = typeof iframeWindow.btnBlueSubmit === "function";
-        const canDraft = typeof iframeWindow.noSubmit === "function";
-        await runAnswerSubmitPolicy({
+      decodeCipherFontSafe(iframeDocument);
+      const handler = new CxQuestionHandler("zj", iframe);
+      await handler.init();
+      if (taskId !== _globalTaskId || iframe.contentDocument !== iframeDocument
+        || ppCxHasCompletedAnswerState(iframeDocument, iframe)) {
+        return "skipped";
+      }
+      const canSubmit = typeof iframeWindow.btnBlueSubmit === "function";
+      const canDraft = typeof iframeWindow.noSubmit === "function";
+      const autoSubmit = readCxParamValue(PP_KEY.ANSWER, PP_KEY.AUTO_SUBMIT, false);
+      const policy = await runAnswerSubmitPolicy({
           addLog: (msg, type) => logStore.addLog(msg, type),
           pageLabel: "章节/作业/测验",
           platformKey: "cx",
-          autoSubmit: readCxParamValue(PP_KEY.ANSWER, PP_KEY.AUTO_SUBMIT, false),
+          autoSubmit,
           filled: Number(handler.answeredCount) || 0,
           total: Number(handler.questions?.length) || 0,
           skipped: Number(handler.skippedCount) || 0,
@@ -11719,9 +12268,9 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
             await iframeWindow.noSubmit();
           },
         });
-        return resolve();
-        })();
-      });
+      if (policy && policy.action === "submit") return "done";
+      // 自动提交关闭属于有意的手动策略，只提示不阻断；其余未提交（填涂率不足/页面不支持）按未确认完成处理
+      return autoSubmit ? "incomplete" : "pending";
     };
 
     const handleSlideshow = async (iframeWindow) => {
@@ -11731,7 +12280,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         iframeWindow.finishJob();
         await delay(3);
         logStore.addLog("课件阅读完成", "success");
-        return Promise.resolve();
+        return "done";
       }
 
       const swiperContainer = iframeWindow.document.querySelector(".swiper-container");
@@ -11742,26 +12291,34 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         });
         const slides = iframeWindow.document.querySelectorAll(".swiper-container .swiper-slide");
         const len = slides.length;
+        if (!len) {
+          logStore.addLog("课件页数为 0，无法确认已完成", "warning");
+          return "incomplete";
+        }
+        if (typeof iframeWindow.swiperNext !== "function") {
+          logStore.addLog("课件无法自动翻页，请手动完成", "danger");
+          return "incomplete";
+        }
         logStore.addLog(`发现课件：带音频 PPT（${len} 页），开始翻阅`, "primary");
         for (let i = 0; i < len; i++) {
-          if (typeof iframeWindow.swiperNext === "function") {
-            iframeWindow.swiperNext();
-          }
+          iframeWindow.swiperNext();
           await delay(0.5);
         }
         await delay(3);
         logStore.addLog("课件翻阅完成", "success");
-        return Promise.resolve();
+        return "done";
       }
 
       const pptWindow = iframeWindow.document.querySelector("#panView")?.contentWindow;
       if (pptWindow) {
         await pptWindow.scrollTo({ top: pptWindow.document.body.scrollHeight, behavior: "smooth" });
         await delay(3);
+        logStore.addLog("课件阅读完成", "success");
+        return "done";
       }
 
-      logStore.addLog("课件阅读完成", "success");
-      return Promise.resolve();
+      logStore.addLog("未识别的课件类型，请手动完成", "danger");
+      return "incomplete";
     };
     const handleEbook = async (iframeWindow) => {
       logStore.addLog("发现电子书，开始阅读", "primary");
@@ -11772,6 +12329,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
     const handleBookReader = async (iframeWindow, iframeDoc) => {
       logStore.addLog("发现书籍阅读任务，开始阅读", "primary");
+      let completed = false;
       try {
         const src = iframeWindow.location?.href || '';
         const timing = src ? parseInt(new URL(src).searchParams.get('timing') || '60') : 60;
@@ -11793,20 +12351,26 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
           const pagers = Array.from(iframeDoc.querySelectorAll('.readerPager'));
           const lastPager = pagers.filter(el => el.style.zIndex === '101')[0];
-          if (lastPager) lastPager.click();
-          logStore.addLog("书籍阅读完成", "success");
+          if (lastPager) {
+            lastPager.click();
+            logStore.addLog("书籍阅读完成", "success");
+            completed = true;
+          } else {
+            logStore.addLog("未找到书籍最后一页翻页按钮，请手动完成", "danger");
+          }
         } else if (iframeWindow.readweb?.goto && typeof iframeWindow.epage !== 'undefined') {
 
           await delay(5);
           iframeWindow.readweb.goto(iframeWindow.epage);
           logStore.addLog("书籍阅读完成", "success");
+          completed = true;
         } else {
           logStore.addLog("无法识别书籍阅读器，请手动完成", "danger");
         }
       } catch (e) {
         logStore.addLog(`书籍阅读出错: ${e.message}`, "danger");
       }
-      return Promise.resolve();
+      return completed ? "done" : "incomplete";
     };
     const awaitFrameReady = async (iframe) => {
       return new Promise((resolve) => {
@@ -11945,9 +12509,14 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
               logStore.addLog("仅视频模式，跳过答题", "primary");
               hasLoggedSkipTip = true;
             }
-            return;
+            return "skipped";
           }
-          return handleAssignment(iframe, iframeDocument, iframeWindow);
+          {
+            const outcome = await handleAssignment(iframe, iframeDocument, iframeWindow);
+            if (outcome === "skipped") return "skipped";
+            if (outcome === "done") return "done";
+            return "pending";
+          }
 
         case 'video':
         case 'audio':
@@ -11956,15 +12525,20 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
               logStore.addLog("仅答题模式，跳过视频等其他内容", "primary");
               hasLoggedSkipTip = true;
             }
-            return;
+            return "skipped";
           }
           if (_completedMediaIframes.has(iframe)) {
             logStore.addLog("媒体任务点已完成，跳过重复处理", "success");
-            return;
+            return "skipped";
           }
-          await handleMediaContent(frameType, iframeDocument, iframe);
-          _completedMediaIframes.add(iframe);
-          return;
+          {
+            const outcome = await handleMediaContent(frameType, iframeDocument, iframe);
+            if (outcome === "done") {
+              _completedMediaIframes.add(iframe);
+              return "done";
+            }
+            return "incomplete";
+          }
 
         case 'slideshow':
           if (onlyAnswer) {
@@ -11972,9 +12546,12 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
               logStore.addLog("仅答题模式，跳过视频等其他内容", "primary");
               hasLoggedSkipTip = true;
             }
-            return;
+            return "skipped";
           }
-          return handleSlideshow(iframeWindow);
+          {
+            const outcome = await handleSlideshow(iframeWindow);
+            return outcome === "done" ? "done" : "incomplete";
+          }
 
         case 'ebook':
           if (onlyAnswer) {
@@ -11982,9 +12559,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
               logStore.addLog("仅答题模式，跳过视频等其他内容", "primary");
               hasLoggedSkipTip = true;
             }
-            return;
+            return "skipped";
           }
-          return handleEbook(iframeWindow);
+          await handleEbook(iframeWindow);
+          return "done";
 
         case 'bookreader':
           if (onlyAnswer) {
@@ -11992,12 +12570,15 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
               logStore.addLog("仅答题模式，跳过书籍阅读", "primary");
               hasLoggedSkipTip = true;
             }
-            return;
+            return "skipped";
           }
-          return handleBookReader(iframeWindow, iframeDocument);
+          {
+            const outcome = await handleBookReader(iframeWindow, iframeDocument);
+            return outcome === "done" ? "done" : "incomplete";
+          }
 
         default:
-          return;
+          return "skipped";
       }
     };
     init();
@@ -12483,6 +13064,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   const useCxExamPreviewLogic = answerExamPreview;
 
   const useCxPlazaTipLogic = () => {
+    ppSetLessonRuntimeActive(false);
     const logStore = useLogStore();
     logStore.addLog("检测到学习通积分课页面", "warning");
     logStore.addLog("积分课请进入课程后，开启复习模式，并关闭自动切换", "warning");
@@ -13146,6 +13728,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     ppfxGuardTrustTimers();
     const logStore = useLogStore();
     if (!zhStudyTuning().answerOn) {
+      ppSetLessonRuntimeActive(false);
       logStore.addLog("当前为「仅视频」模式，已跳过智慧树答题", "warning");
       return;
     }
@@ -13301,6 +13884,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     const questionStore = useQuestionStore();
     try {
       if (!zhStudyTuning().answerOn) {
+        ppSetLessonRuntimeActive(false);
         logStore.addLog("当前为「仅视频」模式，已跳过智慧树答题", "warning");
         return;
       }
@@ -14698,9 +15282,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     if (!zhCaptchaNode()) return false;
     log.addLog("检测到平台验证码，已暂停学习流程；验证完成后会自动继续", "danger");
     if (typeof ppDeskNotify === "function") ppDeskNotify("网课小助手", "智慧树出现验证码，学习流程已暂停，验证完成后会自动继续", "pp-zhs-notice");
-    const originTitle = document.title;
+    const originTitle = ppAfkTitleWithoutPrefix(document.title);
     let flasher = null;
     if (tune.captchaNotify) {
+      ppCaptchaFlashActiveUntil = Date.now() + 600000;
       let flip = false;
       flasher = setInterval(() => {
         flip = !flip;
@@ -14712,6 +15297,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     const startedAt = Date.now();
     while (zhCaptchaNode()) await zhSleep(1.5);
     if (flasher) clearInterval(flasher);
+    ppCaptchaFlashActiveUntil = 0;
     try {
       document.title = originTitle;
     } catch (e) {}
@@ -15632,6 +16218,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const zhBootClassroom = async (stage, log) => {
     if (zhRuntime.booted) return;
+    ppSetLessonRuntimeActive(true);
     zhRuntime.booted = true;
     zhRuntime.epoch += 1;
     zhRestudyReset();
@@ -15726,7 +16313,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       zhLogPageHidden();
       await zhRunClassroomSteps(stage, log, epoch);
     } finally {
-      if (zhRuntime.epoch === epoch) document.removeEventListener("visibilitychange", zhLogPageHidden);
+      if (zhRuntime.epoch === epoch) {
+        document.removeEventListener("visibilitychange", zhLogPageHidden);
+        ppSetLessonRuntimeActive(false);
+      }
     }
   };
 
@@ -16371,11 +16961,13 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     const host = location.hostname;
     const stage = ZH_CLASSROOM_STAGES.find((item) => item.match(host));
     if (!stage) {
+      ppSetLessonRuntimeActive(false);
       log.addLog("当前智慧树页面暂不支持自动学习", "warning");
       return;
     }
     const hint = zhEntryHint();
     if (hint) {
+      ppSetLessonRuntimeActive(false);
       log.addLog(hint, "warning");
       const waiter = setInterval(() => {
         if (zhRuntime.booted) {
@@ -16390,6 +16982,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       return;
     }
     if (!zhStudyTuning().modeOn) {
+      ppSetLessonRuntimeActive(false);
       log.addLog("智慧树「学习」已关闭，当前页面不做处理", "warning");
       return;
     }
@@ -17876,6 +18469,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const useCxExamNotesTipLogic = () => {
     const logStore = useLogStore();
+    ppSetLessonRuntimeActive(false);
     logStore.addLog("已进入考试说明页，请点击进入答题页面后使用", "primary");
   };
 
@@ -17890,6 +18484,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       lastUrl = url;
       const currentGeneration = ++generation;
       const kind = ppZhsSharedExamPageKind(url);
+      ppSetLessonRuntimeActive(kind === "answer");
       if (wasAnswering) useProgressStore().update({ isPlaying: false, detail: "已停止查题" });
       if (kind === "answer") {
         const isActive = () => currentGeneration === generation && window.location.href === url;
@@ -17907,6 +18502,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const useZhsMasteryTipLogic = () => {
     const logStore = useLogStore();
+    ppSetLessonRuntimeActive(false);
     logStore.addLog("当前是掌握度页面，请点击低掌握度知识点上的「去提升」，进入练习后会自动答题", "warning");
     let started = false;
     const timer = setInterval(() => {
@@ -17917,6 +18513,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       if (!String(location.pathname || "").startsWith("/exam")) return;
       started = true;
       clearInterval(timer);
+      ppSetLessonRuntimeActive(true);
       useZhsPaperAnswerLogic();
     }, 1000);
   };
@@ -19926,7 +20523,7 @@ function createPPZhsQueue(options = {}) {
     notes: useCxExamNotesTipLogic,
   };
 
-    const useCxPracticeHostLogic = () => {};
+    const useCxPracticeHostLogic = () => { ppSetLessonRuntimeActive(false); };
 
   const cxLogicRules = [
     { keyword: "/mycourse/studentstudy", logic: useCxChapterLogic },
@@ -20033,11 +20630,13 @@ function createPPZhsQueue(options = {}) {
       const executeLogicByUrl = (url22) => {
         if (ppZhsSharedExamPageKind(url22)) {
           isShow.value = true;
+          ppSetLessonRuntimeActive(ppZhsSharedExamPageKind(url22) === "answer");
           useZhsSharedExamRouter();
           return;
         }
         if (ppIsZhsMasteryReadOnlyPage(url22)) {
           isShow.value = true;
+          ppSetLessonRuntimeActive(false);
           logStore.addLog("掌握度历史或结果页，已跳过自动答题", "info");
           return;
         }
@@ -20059,6 +20658,7 @@ function createPPZhsQueue(options = {}) {
         if (cxAnswerKind === "blocked") {
           _GM_setValue('pp_exam_sequential', false);
           isShow.value = true;
+          ppSetLessonRuntimeActive(false);
           logStore.addLog("已跳过当前学习通页面的自动查题", "info");
           return;
         }
@@ -20074,13 +20674,15 @@ function createPPZhsQueue(options = {}) {
           isShow.value = true;
           const modeLabel = getCxModeLabel();
           if (modeLabel) logStore.addLog(modeLabel, "info");
-          startAfkHeartbeat();
+          startAfkHeartbeat({ isScriptActive: () => isShow.value });
           const _ppRunLogic = () => {
             if (cxAnswerLogic && cxAnswerKind !== "notes" && ppCxHasCompletedAnswerState(document)) {
               if (cxAnswerKind !== "work") _GM_setValue('pp_exam_sequential', false);
+              ppSetLessonRuntimeActive(false);
               logStore.addLog("已跳过当前学习通页面的自动查题", "info");
               return;
             }
+            ppSetLessonRuntimeActive(true);
             logic();
           };
           ppWaitPageLoaded(10000).then((reason) => {
@@ -20096,6 +20698,7 @@ function createPPZhsQueue(options = {}) {
           _GM_setValue('pp_exam_sequential', false);
         }
         isShow.value = false;
+        ppSetLessonRuntimeActive(false);
       };
       executeLogicByUrl(url2);
       const queueController = ppQueueForPage();
