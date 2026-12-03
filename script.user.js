@@ -2,7 +2,7 @@
 // @name         |🥇PP网课小助手|飘飘|
 // @namespace    飘飘
 // @license      MIT
-// @version      4.7.1
+// @version      4.7.2
 // @author       PIAOPIAO
 // @description  (´-ω-`)《题库免费、AI 双校验，这合理吗？》｜超星学习通·知到智慧树·雨课堂｜Claude/ChatGPT/Gemini/DeepSeek等N款AI都支持哦｜视频自动播放倍速+章节任务+作业考试全题型自动答题｜手机平板可用｜
 // @icon         https://cdn.jsdmirror.com/gh/piaopiaosir/pp-course-assistant@main/newicon.png
@@ -7763,7 +7763,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
 
-  // "on" / "off" / "unknown"：unknown 表示当前平台没有「激活挂机」开关，不做提醒
   const readGlobalAfkState = () => {
     try {
       const store = useConfigStore();
@@ -7846,21 +7845,18 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   };
   const afkInterval = (cb, ms) => afkIntervalHandle(cb, ms);
 
-  // 当前页面是否还有脚本逻辑真正在跑（提示类/只读页会置 false，避免在无事可做的页面提醒）
   let ppLessonRuntimeActive = false;
   let ppAfkGuardRefresh = null;
   const ppSetLessonRuntimeActive = (active) => {
     const next = Boolean(active);
     const prev = ppLessonRuntimeActive;
     ppLessonRuntimeActive = next;
-    // 页面已经隐藏但开始干活时，守卫需要立刻重新评估一次，否则整轮漏报
     if (next && !prev && typeof ppAfkGuardRefresh === "function") {
       try { ppAfkGuardRefresh(); } catch (e) {}
     }
   };
   const ppLessonRuntimeIsActive = () => ppLessonRuntimeActive;
 
-  // 已知不需要挂机提醒的页面：SPA 路由切换后也能实时判断
   const ppIsCxLikeHost = (href) => {
     try {
       return /(^|\.)(chaoxing\.com|xuexitong\.com|xueyinonline\.com|edu\.cn|nbdlib\.cn|hnsyu\.net|gdhkmooc\.com|sslibrary\.com)$/i.test(new URL(href).hostname);
@@ -7887,7 +7883,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     try { return window.top === window; } catch (e) { return false; }
   };
 
-  // 防切屏会改写 document.hidden/visibilityState，这里提前保存原生 getter 供挂机提醒使用
   const ppNativeDocAddEventListener = (() => { try { return document.addEventListener.bind(document); } catch (e) { return null; } })();
   const ppNativeWinAddEventListener = (() => { try { return window.addEventListener.bind(window); } catch (e) { return null; } })();
 
@@ -7922,7 +7917,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   const PP_AFK_REMINDER_LOG =
     "检测到浏览器最小化且未开启「激活挂机」：请在「配置」→「模式设置」中打开「激活挂机」开关，否则脚本可能无法正常工作";
 
-  // 通知统一由顶层页面发送并去重：子框架只请求顶层发，避免父子各弹一条
   const ppAfkNotifyDesktop = () => {
     let granted = false;
     try {
@@ -7949,8 +7943,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   } catch (e) {}
 
-  // 浏览器最小化/切到后台且未开启「激活挂机」时提醒用户：
-  // 每次进入隐藏状态最多提醒 3 次（间隔 1 分钟），并让标签页标题闪烁提示
   const installAfkVisibilityGuard = (() => {
     let installed = false;
     return (options) => {
@@ -7979,7 +7971,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       let lastWrittenTitle = null;
       let flashStartedAt = 0;
 
-      // 只还原“自己最后写入的标题”，避免把验证码闪烁或 SPA 更新后的标题覆盖掉
       const restoreTitleIfOwned = () => {
         let current = null;
         try { current = document.title; } catch (e) { current = null; }
@@ -8021,12 +8012,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           let currentTitle = "";
           try { currentTitle = document.title; } catch (e) { currentTitle = ""; }
           if (Date.now() < ppCaptchaFlashActiveUntil || currentTitle.indexOf("【需验证】") === 0) {
-            // 验证码闪烁优先，避免把它写进快照
             stopTitleFlash();
             return;
           }
           if (lastWrittenTitle !== null && currentTitle !== lastWrittenTitle && currentTitle !== originTitle) {
-            // 页面自己改了标题（SPA 路由/播放器），收养新标题，避免把新标题覆盖回旧值
             originTitle = currentTitle;
           }
           flip = !flip;
@@ -8069,8 +8058,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           return false;
         }
       };
-      // 尽量让桌面通知能真正送达：未开启「激活挂机」时，借用户的一次真实点击申请通知权限。
-      // 条件不满足或请求失败时不消耗机会，只做 10 分钟节流，最多尝试 3 次。
       let permissionReqAt = 0;
       let permissionReqCount = 0;
       const askNotifyPermission = (event) => {
@@ -8147,7 +8134,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         reminderCount = 0;
         clearHidden();
         if (!shouldRemind()) return;
-        // 短暂切走（例如切到别的标签页看几秒）不打扰，持续隐藏才提醒
         hiddenTimer = setTimeout(() => {
           hiddenTimer = null;
           if (!shouldRemind()) return;
@@ -8163,7 +8149,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       };
 
       ppAfkGuardRefresh = handleVisibility;
-      // 用脚本加载时缓存的原生注册函数，避免被雨课堂“防切屏”拦截后失效
       const addDocListener = ppNativeDocAddEventListener || ((type, fn, opts) => document.addEventListener(type, fn, opts));
       const addWinListener = ppNativeWinAddEventListener || ((type, fn, opts) => window.addEventListener(type, fn, opts));
       addDocListener("visibilitychange", handleVisibility);
@@ -8171,7 +8156,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       document.addEventListener("keydown", onUserGesture, { capture: true, passive: true });
       addWinListener("pagehide", handlePageHide);
       addWinListener("pageshow", handleVisibility);
-      // 页面可能在隐藏状态下才被脚本接管，先补一次状态检查
       if (isPageHidden()) handleVisibility();
     };
   })();
@@ -10111,7 +10095,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
 
   const ppCxTaskTab = (doc) => doc.querySelector("#prev_tab .prev_ul li.active");
 
-  // 学习通任务点类型的中文名，用于日志里说明“正在处理/完成了什么类型的任务点”
   const PP_CX_TASK_TYPE_LABELS = {
     video: "视频",
     audio: "音频",
@@ -10122,14 +10105,11 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   };
   const ppCxTaskTypeLabel = (frameType) => PP_CX_TASK_TYPE_LABELS[frameType] || "任务点";
 
-  // 尽量取当前任务点的标题：先找 iframe 所在卡片的 .prev_title，再退回页面标题、iframe 内标题
   const ppCxTaskPointTitle = (iframe) => {
     const readText = (el) => {
       const text = el ? String(el.textContent || "").replace(/\s+/g, " ").trim() : "";
       return text ? text.slice(0, 40) : "";
     };
-    // 只认“能归属到当前任务点”的标题：向上最多 6 层，每层必须只有一个 .prev_title；
-    // 共用容器里出现多个候选时不猜，交给后面的页面标题/iframe 标题
     try {
       const ownerDoc = (iframe && iframe.ownerDocument) || document;
       const boundary = ownerDoc.documentElement;
@@ -10602,7 +10582,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
             if (!isCurrent()) return;
             logStore.addLog("本页任务点已处理", "success");
             if (taskFailed) {
-              // 有任务点抛错时不要自动离开本节，避免把未完成的任务点直接跳过
               logStore.addLog("本页有任务点处理出错，已停止自动切换，请留在本页检查后手动点「下一节」", "warning");
               ppCxDeskNotify("网课小助手", "学习通本页有任务点处理出错，已停止自动切换，请检查后手动继续");
               return;
@@ -12106,7 +12085,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
                 finish("incomplete");
                 return;
               }
-              // 只以播放器的 ended 信号判完成，不按 currentTime 猜测
               if (mediaElement.ended) {
                 finish("done");
                 return;
@@ -12296,7 +12274,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           },
         });
       if (policy && policy.action === "submit") return "done";
-      // 自动提交关闭属于有意的手动策略，只提示不阻断；其余未提交（填涂率不足/页面不支持）按未确认完成处理
       return autoSubmit ? "incomplete" : "pending";
     };
 
@@ -17067,7 +17044,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
 
-  // 播放器菜单里的最大倍速（雨课堂 xt-speedlist 的选项文本）
   const yktMaxMenuRate = () => {
     try {
       const listEl = document.querySelector("xt-speedlist");
@@ -17078,7 +17054,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     return 2;
   };
 
-  // 按当前配置计算目标倍速（手动 / 自动 / 突破），供视频、音频、课件、课堂共用
   const yktEffectiveRate = () => {
     const autoRate = readYktParam(PP_KEY.VIDEO, PP_KEY.AUTO_RATE, false);
     const breakRate = readYktParam(PP_KEY.VIDEO, PP_KEY.BREAK_RATE, false);
@@ -17089,7 +17064,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     return Math.min(menuMax, Math.max(1, userRate));
   };
 
-  // 任务区里的可见媒体元素（优先 .detail-container，兜底全页）
   const yktMediaCandidates = (doc) => {
     const root = doc || document;
     const list = [];
@@ -17131,19 +17105,15 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     const scopedPool = hasTag ? matchedScoped : scoped;
     const allPool = hasTag ? matchedAll : all;
     const pickFrom = (list) => {
-      // 先找正在播放的，再找未结束的，最后才退回任意节点（调用方需自行处理 ended）
       const playing = list.find((el) => !el.paused && !el.ended);
       if (playing) return playing;
       const unfinished = list.find((el) => !yktMediaFinished(el));
       if (unfinished) return unfinished;
       return list[0] || null;
     };
-    // 任务区（.detail-container）优先，找不到才用页面其它媒体，避免误接管页外播放器
     return pickFrom(scopedPool) || pickFrom(allPool);
   };
 
-  // 平台自己的进度文案兜底：媒体元素拿不到/不派发 ended 时用它判断任务已完成。
-  // 只认任务区里的短文案，并精确匹配 100/99/98% 或“已完成”，避免命中“未达到98%”“198%”等。
   const yktUiProgressDone = (doc, media) => {
     try {
       const root = doc || document;
@@ -17157,7 +17127,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           return true;
         }
       };
-      // 优先绑定到正在播放的媒体所在任务区，避免命中其它/上一个任务的 100%
       let scopeDoc = root;
       let scoped = null;
       try {
@@ -17168,7 +17137,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       if (media && !scoped) return false;
       const details = scoped ? [scoped] : Array.from(scopeDoc.querySelectorAll(".detail-container")).filter(visible);
       if (details.length) {
-        // 只认当前可见任务区；任务区里没有进度文案就返回 false，不再退回页外可能残留的 100%
         const texts = Array.from(details[0].querySelectorAll(YKT_SEL.progressText))
           .map(read)
           .filter(Boolean);
@@ -17183,7 +17151,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
 
-  // xt 播放器的时间显示 "mm:ss / mm:ss"（或 hh:mm:ss）作为另一条完成信号
   const yktPlayerTimeDone = (doc, media) => {
     try {
       const root = doc || document;
@@ -17245,7 +17212,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       ok = false;
     }
     if (!ok) {
-      // iframe 等跨 realm 元素：取不到原型 setter 时退回直接赋值
       try {
         if (media.__ppRateLocked) {
           try { delete media.playbackRate; } catch (e) {}
@@ -17271,7 +17237,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     const duration = Number(media.duration);
     const current = Number(media.currentTime);
     if (!Number.isFinite(duration) || duration <= 0) return false;
-    // 短视频（<3s）尾部判定不可靠，只认原生 ended，避免“没播就算完”
     if (duration <= 3) return false;
     return Number.isFinite(current) && current >= duration - epsilon;
   };
@@ -17488,8 +17453,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
 
-  // 防切屏：拦掉平台新注册的 visibilitychange/blur/pagehide，并伪装可见性。
-  // 挂机守卫用 ppRealVisibility（原生 getter），不受这里伪装影响。
   let ppYktScreenGuardUndo = null;
   const installYktScreenGuard = () => {
     if (ppYktScreenGuardUndo) return true;
@@ -17554,7 +17517,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     return installYktScreenGuard();
   };
 
-  // document-start 阶段就安装：页面早期注册的 visibility/blur 监听也能被拦下
   try {
     const bootHost = String(location.hostname || "").toLowerCase();
     if (/(^|\.)(yuketang\.cn|gdufemooc\.cn)$/.test(bootHost)) {
@@ -17575,7 +17537,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   } catch (e) {}
 
-  // 关闭“好好学习/继续观看/报告老师”这类观看提醒弹窗
   const yktDismissPopups = (logStore, doc) => {
     try {
       const root = doc || document;
@@ -17641,7 +17602,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         }
       });
       for (const detail of details) {
-        // 只信与当前任务标题对得上的任务区；对不上说明还是上一任务的残留，不能据此跳过
         const detailText = String(detail.innerText || "").replace(/\s+/g, "");
         if (!detailText.includes(activeTitle)) continue;
         const boxes = Array.from(detail.querySelectorAll(".box"));
@@ -17698,7 +17658,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
   };
 
   const useYktPptRead = async (logStore) => {
-    // 1) 翻页：同一个未读页连续两次仍未被标记已读，说明翻页没生效，停止重试
     let advancedPages = 0;
     let lastPending = null;
     for (let guard = 0; guard < 500; guard++) {
@@ -17713,12 +17672,10 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       lastPending = pending[0];
       try { pending[0].click(); } catch (e) {}
       await afkWait(1200);
-      // 只有未读页数量真的减少，才认为这一页翻成功了
       if (pendingList().length < pending.length) advancedPages += 1;
     }
     if (advancedPages) logStore.addLog(`课件翻页完成（共 ${advancedPages} 页）`, "success");
 
-    // 2) 课件内嵌视频：逐个点开 .video-box；播放器被关闭时重新点开，最多 6 次
     const playedKeys = new Set();
     let playedVideos = 0;
     let failedVideos = 0;
@@ -17729,7 +17686,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       box.__ppYktBoxHandled = true;
       let done = false;
       for (let attempt = 0; attempt < 6 && !done; attempt += 1) {
-        // 点开前记录现有媒体，点开后优先选“新增/换源”的媒体，避免误选残留的旧视频
         const snapshot = () => Array.from(document.querySelectorAll("video, audio")).map((el) => ({
           el,
           src: String(el.currentSrc || el.src || "")
@@ -17752,7 +17708,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
           .map((item) => item.el);
         let media = fresh.find((el) => !el.paused) || fresh[0] || null;
         if (!media) {
-          // 只退回到与当前课件盒/播放器容器关联的媒体，不接管页外播放器
           let container = null;
           try {
             container = box.closest(".video-box, .xt_video_player, .video-player, #video-box")
@@ -17769,7 +17724,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         if (!media) continue;
         const key = String(media.currentSrc || media.src || "");
         if (key && playedKeys.has(key)) {
-          // 同一视频已经播过，但盒子还没显示已完成：等平台更新状态
           await afkWait(1500);
           if (/已完成/.test((box.innerText || "").trim())) done = true;
           continue;
@@ -17797,7 +17751,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       );
     }
 
-    // 3) 只有展示型/无法识别翻页的课件：存在未结束的媒体就兜底播一次
     if (!advancedPages && !playedVideos && !failedVideos) {
       const media = yktFindMedia(document, { preferTag: "video" }) || yktFindMedia(document);
       if (media && !yktMediaFinished(media)) {
@@ -18964,7 +18917,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     }
   };
 
-  // 雨课堂「课堂互动」任务：接管 iframe 里的视频/音频，播完返回课程目录
   const useYktClassroomLogic = async () => {
     if (ppPlatformOf(window.location.href) !== "ykt") return;
     const logStore = useLogStore();
@@ -19034,7 +18986,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     let frameUnreadable = false;
     for (let guard = 0; guard < 80; guard += 1) {
       yktDismissPopups(logStore, useTopFallback ? document : (frameDoc || document));
-      // iframe 可能被播放器重建：每轮重新取一次；新 frame 不可读时不要退回旧 doc
       if (!useTopFallback) {
         const nextFrame = frameOf();
         const nextDoc = frameDocOf(nextFrame);
@@ -19057,9 +19008,7 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         const list = Array.from(rootDoc.querySelectorAll("video, audio"));
         for (const el of list) {
           if (yktMediaFinished(el)) continue;
-          // 同一元素换源（auto-next 复用播放器）要按新资源重新识别
           const src = String(el.currentSrc || el.src || "");
-          // 无 URL 的媒体也必须按元素区分，避免多个元素共用同一个 key 漏播
           const key = `${segIdOf(el)}|${src || "element"}`;
           if (attemptedKeys.has(key)) continue;
           media = el;
@@ -19116,7 +19065,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     await yktReturnToCourse(logStore);
   };
 
-  // 雨课堂课件页（/studentCards）：有任务树就按任务树处理，否则按课件处理
   const useYktStudentCardsLogic = async () => {
     if (ppPlatformOf(window.location.href) !== "ykt") return;
     const logStore = useLogStore();
@@ -19173,7 +19121,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
     await yktReturnToCourse(logStore);
   };
 
-  // 雨课堂 pro/lms 旧版/新版课程页：专用流程
   const useYktProLmsLogic = async () => {
     if (ppPlatformOf(window.location.href) !== "ykt") return;
     const logStore = useLogStore();
@@ -19195,7 +19142,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       return;
     }
 
-    // 旧版：左侧 leaf-detail 列表，点击任务通常新开标签页；本页不做播放成功判定
     const leafDetails = Array.from(document.querySelectorAll(".leaf-detail"));
     const headerBar = document.querySelector(".header-bar");
     if (leafDetails.length && !headerBar) {
@@ -19242,7 +19188,6 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
       return;
     }
 
-    // 新版：.header-bar + .btn-next
     const readState = () => {
       try {
         const header = document.querySelector(".header-bar");
@@ -19261,15 +19206,12 @@ ppAddStartupStyle(LAYOUT_CSS_GLOBAL);
         return { title: "", typeClass: "", status: "" };
       }
     };
-    // 进度文案要精确：不能把“未达到98%”“198%”“尚未完成”当成完成
     const proStatusDone = (text) => {
       const str = String(text || "");
-      // 只用独立的完成 token，避免“尚未完成/未达到100%”等文案误判
       return str.split(/[\s,，;；|/]+/).filter(Boolean)
         .some((token) => token === "100%" || token === "已完成");
     };
     const taskIdentityOf = (state) => `${state.title}|${state.typeClass}`;
-    // 返回 done / changed / timeout：期间任务被手动切换时立即取消本轮推进
     const waitStatusDone = async (timeoutMs, identity) => {
       const startAt = Date.now();
       while (Date.now() - startAt < timeoutMs) {
@@ -21693,7 +21635,6 @@ function createPPZhsQueue(options = {}) {
           const urlKeyOf = (value) => {
             try {
               const parsed = new URL(value, window.location.href);
-              // 只比路由身份：平台常在等待期间 replaceState 清理 query/hash 参数
               const hashRoute = parsed.hash && parsed.hash.indexOf("#/") === 0
                 ? parsed.hash.split("?")[0]
                 : "";
