@@ -4,6 +4,36 @@
 - > 强烈要求您仅处理无用水课，强烈要求您不使用该脚本，违反你的专业课程要求，学生行为准则等....
 ---
 
+## 💖 赞助商
+
+<table>
+  <tbody>
+    <tr>
+      <td align="center" width="180">
+        <a href="https://topapi.io/register?aff=pp666"><img src="https://topapi.io/apple-touch-icon.png" width="88" alt="Top API" /></a>
+        <br />
+        <a href="https://topapi.io/register?aff=pp666"><b>topapi.io</b></a>
+        <br />
+        <sub>AI 模型统一接入</sub>
+      </td>
+      <td>
+        <b>是不是也遇到过这些情况？</b>
+        <ul>
+          <li>想用 Codex、Claude Code，卡在没账号、没外币卡；</li>
+          <li>想试试 GPT、Claude、Gemini，却不知道去哪儿找靠谱的接口；</li>
+          <li>好不容易找到一家，又怕倍率虚标、怕跑路、怕充完就涨价。</li>
+        </ul>
+        <a href="https://topapi.io/register?aff=pp666"><b>Top API</b></a> 做的就是这个事：一个接口地址、一把密钥，GPT、Claude、Gemini、Grok 和图像 / 多模态模型都能调，兼容 OpenAI SDK；Codex、Claude Code 这类能自定义 API 的软件，把地址填进去就能用。<br />
+        <b>凭什么放心：</b>多节点路由 + 健康检测 + 故障切换，高峰期不容易断；密钥隔离、额度管理、调用日志都有，花了多少随时能查；参考倍率 GPT 0.01 / Claude 0.2 / Gemini 0.05 / Grok 0.05，对账有疑问可以找管理员要脱敏的计费核验报告；站内还有官方 QQ 群，遇到问题可以直接问。<br />
+        <b>丑话说前头：</b>这是第三方中转，不是官方直连，价格、额度和模型上下架都以站内实时为准；建议先领免费额度小额试，用顺了再续，别一上来就充一大笔。<br />
+        <b>🎁 PP × Top API 联合福利：注册填 <code>pp666</code>，送 2 元试用 →</b> <a href="https://topapi.io/register?aff=pp666"><b>点此注册</b></a>
+      </td>
+    </tr>
+  </tbody>
+</table>
+
+---
+
 ##  全部页面
 ![PP 网课小助手 8 个页签与两种收起形态](https://scriptcat.org/api/v2/resource/image/xO904aCE8vOVcX0o)
 
@@ -146,3 +176,14 @@
 - 因使用方式不当造成的学习记录异常或账号风险，需由使用者自行承担
 - 本项目完全开源，免费，仅供技术学习和交流，开发者团队并未授权任何组织、机构以及个人将其用于商业或者盈利性质的活动。也从未使用本项目进行任何盈利性活动。未来也不会将其用于开展营利性业务。个人或者组织，机构如果使用本项目产生的各类纠纷，法律问题，均由其本人承担。
 - 如果您开始使用本项目，即视为同意项目免责声明中的一切条款，条款更新不再另行通知。开发者仅接受和捐赠者之间不构成购买或雇佣关系的捐赠或者赞赏。 如果您选择捐赠此项目，我们会列出一份捐赠者名单（包含捐赠金额，日期），但不会公布您的捐赠账号。如果您选择捐赠，那么我将视之为您完全自愿的，没有任何雇佣，购买关系的捐赠。
+
+---
+
+## 🔗 项目地址
+
+本说明文件同时用于热更新与非热更新两个仓库，按需选择：
+
+- 非热更新版：https://github.com/piaopiaosir/pp-course-assistant
+- 热更新版：https://github.com/piaopiaosir/pp-course-assistant-hot-update
+
+欢迎 Star ⭐ / 提 Issue / 提 PR，问题与建议也可以通过「反馈」页留言
