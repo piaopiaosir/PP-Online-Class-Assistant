@@ -26,7 +26,7 @@
         <a href="https://topapi.io/register?aff=pp666"><b>Top API</b></a> 做的就是这个事：一个接口地址、一把密钥，GPT、Claude、Gemini、Grok 和图像 / 多模态模型都能调，兼容 OpenAI SDK；Codex、Claude Code 这类能自定义 API 的软件，把地址填进去就能用。<br />
         <b>凭什么放心：</b>多节点路由 + 健康检测 + 故障切换，高峰期不容易断；密钥隔离、额度管理、调用日志都有，花了多少随时能查；参考倍率 GPT 0.01 / Claude 0.2 / Gemini 0.05 / Grok 0.05，对账有疑问可以找管理员要脱敏的计费核验报告；站内还有官方 QQ 群，遇到问题可以直接问。<br />
         <b>丑话说前头：</b>这是第三方中转，不是官方直连，价格、额度和模型上下架都以站内实时为准；建议先领免费额度小额试，用顺了再续，别一上来就充一大笔。<br />
-        <b>🎁 PP × Top API 联合福利：注册填 <code>pp666</code>，送 $2 试用 →</b> <a href="https://topapi.io/register?aff=pp666"><b>点此注册</b></a>
+        <b>🎁 PP × Top API 联合福利：注册填 <code>pp666</code>，送 ￥2 试用 →</b> <a href="https://topapi.io/register?aff=pp666"><b>点此注册</b></a>
       </td>
     </tr>
   </tbody>
